@@ -14,7 +14,7 @@
       "review": "Code Review",
       "blocked": "Blocked"
     },
-    "statusOrder": ["New", "Assigned", "In Progress", "Code Review", "In Test", "Blocked", "Need Info"]
+    "statusOrder": ["New", "To Do", "Assigned", "In Progress", "Code Review", "In Review", "In Test", "Blocked", "Need Info"]
   },
   "github": {
     "token": "",

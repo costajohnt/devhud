@@ -468,3 +468,24 @@ test('wantsHelp: flag-position help only, never inside free text', () => {
   expect(wantsHelp(['pr-comment', 'acme/x#1', '-h'])).toBe(false);
   expect(wantsHelp(['todo'])).toBe(false);
 });
+
+// Upgrade window (#171 review): a CLI from this release talking to a server
+// still running the bucket-era code gets a payload with no `groups` and an
+// ack reply with `bucket` instead of `jiraStatus`. Neither may crash or
+// misreport the ack as a no-op.
+test('status and ack against a pre-groups server: no crash, ack still reported', async () => {
+  const legacy = { ...makeSnapshot({ updatedAt: '2026-07-01T00:00:00Z', doneTotal: 2 }), groups: undefined } as unknown as Snapshot;
+  expect(formatStatus(legacy)).toBe('Done: 2');
+
+  const statePath = tempStatePath();
+  writeApiToken(statePath, 'tok');
+  const fetchSpy = vi.spyOn(global, 'fetch')
+    .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ ok: true, bucket: 'in_progress' }) } as Response);
+  try {
+    const { code, out } = await run(['ack', 'P-1'], { config, statePath, viaServer: true });
+    expect(code).toBe(0);
+    expect(out).toBe('P-1: acknowledged');
+  } finally {
+    fetchSpy.mockRestore();
+  }
+});

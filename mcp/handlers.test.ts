@@ -278,3 +278,20 @@ test('boardStatus leaves out prLog and caps doneCards, keeping doneTotal', async
   expect(r.doneCardsShown).toBe(BOARD_DONE_CARDS);
   expect(r.doneTotal).toBe(30);
 });
+
+// Upgrade window (#171 review): an MCP process from this release proxying to
+// a bucket-era server gets a snapshot with no `groups`.
+test('doRefresh against a pre-groups server returns empty counts instead of throwing', async () => {
+  const statePath = tempStatePath();
+  writePidFile(join(dirname(statePath), 'server.pid'), 39223);
+  const viaServerConfig: Config = { ...config, demo: false, port: 39223 };
+  const legacy = { updatedAt: 'x', errors: { jira: null, github: null }, buckets: { in_progress: [] }, newlyDone: [] };
+  const fetchSpy = vi.spyOn(global, 'fetch')
+    .mockResolvedValueOnce({ ok: true } as Response) // probeServer's own check
+    .mockResolvedValueOnce({ ok: true, status: 200, json: async () => legacy } as Response);
+  try {
+    expect(await doRefresh({ config: viaServerConfig, statePath })).toEqual({ counts: {}, errors: legacy.errors, newlyDone: [] });
+  } finally {
+    fetchSpy.mockRestore();
+  }
+});

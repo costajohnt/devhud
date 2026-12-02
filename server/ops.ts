@@ -82,7 +82,9 @@ export async function opRefresh(ctx: OpCtx): Promise<Snapshot | OpError> {
   return payload;
 }
 
-export interface OpActionResult { ok: true; jiraStatus: string | null; }
+// jiraStatus is absent (not null) when a pre-#171 server answered: it
+// reports the card's bucket instead, and the ack still happened.
+export interface OpActionResult { ok: true; jiraStatus?: string | null; }
 
 export async function opAction(ctx: OpCtx, { type, key, reason }: {
   type: string; key: string; reason?: string;
@@ -100,7 +102,8 @@ export async function opAction(ctx: OpCtx, { type, key, reason }: {
     // /api/action's own response already carries the card's status — no
     // need for a second round-trip to /api/data just to look it up.
     const j = await res.json().catch(() => ({})) as { jiraStatus?: string | null; error?: string };
-    return res.ok ? { ok: true, jiraStatus: j.jiraStatus ?? null } : { error: j.error ?? `HTTP ${res.status}` };
+    if (!res.ok) return { error: j.error ?? `HTTP ${res.status}` };
+    return 'jiraStatus' in j ? { ok: true, jiraStatus: j.jiraStatus ?? null } : { ok: true };
   }
   const blockingPid = serverAppearsRunning(ctx.statePath);
   if (blockingPid) return { error: splitBrainError(blockingPid) };

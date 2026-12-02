@@ -162,7 +162,7 @@ The full snapshot returned by `/api/refresh` and (once populated) `/api/data`:
 }
 ```
 
-`groups` holds every in-flight card (To Do and Blocked included; Done and Canceled are not), one group per distinct Jira status. Statuses that differ only in case or surrounding whitespace share a group, labelled by the first card's spelling. Groups are ordered by `jira.statusOrder` (default New, Assigned, In Progress, Code Review, In Test, Blocked, Need Info), with unlisted statuses after them alphabetically. This replaced the `buckets`/`todo`/`blocked` fields in #171; a `state.json` written before that has its groups rebuilt from the old bucket items on load.
+`groups` holds every in-flight card (To Do and Blocked included; Done and Canceled are not), one group per distinct Jira status. Statuses that differ only in case or surrounding whitespace share a group, labelled with the matching `jira.statusOrder` entry, or else the first card's trimmed spelling. Cards with an empty status go in a last group labelled `(no status)`. Groups are ordered by `jira.statusOrder` (default New, To Do, Assigned, In Progress, Code Review, In Review, In Test, Blocked, Need Info), with unlisted statuses after them alphabetically. This replaced the `buckets`/`todo`/`blocked` fields in #171; a `state.json` written before that has its groups rebuilt from the old bucket items on load.
 
 ### Item (board card)
 

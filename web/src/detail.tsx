@@ -236,7 +236,10 @@ export function Detail({ item, onClose, act, actionInFlight }:
         </div>
       </div>
 
-      <div class="action-bar">
+      {/* Nothing to acknowledge (a To Do or Blocked card, or one already
+          acked): no button, since a stray click would still advance the seen
+          horizons and hide comments that arrive before the next refresh. */}
+      {(item.attention.length > 0 || item.newComments.length > 0) && <div class="action-bar">
         <button
           type="button"
           class="action-btn action-btn--override"
@@ -245,7 +248,7 @@ export function Detail({ item, onClose, act, actionInFlight }:
         >
           Acknowledge
         </button>
-      </div>
+      </div>}
     </div>
   );
 }

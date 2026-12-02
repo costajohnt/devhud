@@ -189,25 +189,32 @@ export const sameStatus = (a: string | undefined, b: StatusNames | undefined): b
 };
 
 // Board group order when config.jira.statusOrder is unset (#171).
-export const DEFAULT_STATUS_ORDER = ['New', 'Assigned', 'In Progress', 'Code Review', 'In Test', 'Blocked', 'Need Info'];
+export const DEFAULT_STATUS_ORDER = ['New', 'To Do', 'Assigned', 'In Progress', 'Code Review', 'In Review', 'In Test', 'Blocked', 'Need Info'];
+// Label for cards whose Jira status is empty; that group sorts last.
+export const NO_STATUS = '(no status)';
 
 // One group per Jira status, in `order` (sameStatus matching), then any
-// status not in it alphabetically. Cards whose status differs only in case or
-// padding share a group, named after the first card seen; item order within
-// a group is the caller's.
+// status not in it alphabetically, then the no-status group. Cards whose
+// status differs only in case or padding share a group. Its label is the
+// matching `order` entry, else the first card's trimmed spelling, so it does
+// not change with whichever card happens to come first; item order within a
+// group is the caller's.
 export function statusGroups(items: Item[], order: readonly string[] = DEFAULT_STATUS_ORDER): StatusGroup[] {
-  const groups = new Map<string, StatusGroup>();
+  const groups = new Map<string, StatusGroup & { rank: number }>();
   for (const item of items) {
-    const id = item.jiraStatus.trim().toLowerCase();
+    const name = item.jiraStatus.trim();
+    const id = name.toLowerCase();
     let g = groups.get(id);
-    if (!g) groups.set(id, g = { status: item.jiraStatus, items: [] });
+    if (!g) {
+      const i = name ? order.findIndex(o => sameStatus(name, o)) : -1;
+      const status = !name ? NO_STATUS : i >= 0 ? order[i]!.trim() : name;
+      groups.set(id, g = { status, items: [], rank: !name ? order.length + 1 : i >= 0 ? i : order.length });
+    }
     g.items.push(item);
   }
-  const rank = (status: string) => {
-    const i = order.findIndex(o => sameStatus(status, o));
-    return i < 0 ? order.length : i;
-  };
-  return [...groups.values()].sort((a, b) => rank(a.status) - rank(b.status) || a.status.localeCompare(b.status));
+  return [...groups.values()]
+    .sort((a, b) => a.rank - b.rank || a.status.localeCompare(b.status))
+    .map(({ status, items }) => ({ status, items }));
 }
 
 // The single status name to transition a card to when config lists several.

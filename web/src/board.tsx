@@ -50,8 +50,13 @@ export function prBadge(pr: PrRef): { text: string; cls: string } {
 // there is no fixed status-to-color map.
 const GROUP_COLORS = ['blue', 'amber', 'teal', 'red', 'muted'];
 const groupColor = (i: number) => GROUP_COLORS[i % GROUP_COLORS.length]!;
-// Anchor id for a group's section, linked from its stat card.
-export const groupId = (status: string) => `status-${status.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
+// Anchor id for a group's section, linked from its stat card. The index (its
+// place in data.groups) keeps it unique: "In Test" and "In-Test" slug alike,
+// and an all-emoji status slugs to nothing.
+export const groupId = (status: string, i: number) => {
+  const slug = status.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+  return slug ? `status-${i}-${slug}` : `status-${i}`;
+};
 
 // How many Done cards the board's collapsed Done group lists; the Done page
 // has the rest.
@@ -78,12 +83,17 @@ export function useBoardFilter(data: DashboardData | null) {
     if (repoFilter !== 'all' && i.pr?.repo !== repoFilter) return false;
     return !q || i.key.toLowerCase().includes(q.toLowerCase()) || i.summary.toLowerCase().includes(q.toLowerCase());
   };
-  const visibleGroups = groups.filter(g => statusFilter === 'all' || g.status === statusFilter);
+  // A filter on a status no longer on the board (its last card moved on)
+  // falls back to all rather than showing an empty board under a blank
+  // select. Matched like the server groups: ignoring case and padding.
+  const norm = (s: string) => s.trim().toLowerCase();
+  const active = statusFilter === 'all' ? undefined : groups.find(g => norm(g.status) === norm(statusFilter));
+  const visibleGroups = active ? [active] : groups;
   const total = groups.reduce((n, g) => n + g.items.length, 0);
   const shown = visibleGroups.reduce((n, g) => n + g.items.filter(match).length, 0);
 
   return {
-    q, setQ, statusFilter, setStatusFilter, repoFilter, setRepoFilter, repos, match, total, shown, visibleGroups,
+    q, setQ, statusFilter: active?.status ?? 'all', setStatusFilter, repoFilter, setRepoFilter, repos, match, total, shown, visibleGroups,
     statuses: groups.map(g => g.status),
   };
 }
@@ -96,7 +106,7 @@ export function BoardStats({ data }: { data: DashboardData }) {
   return (
     <div class="stats-bar animate-in delay-1">
       {data.groups.map((g, i) => (
-        <a key={g.status} class={`stat-card ${groupColor(i)}`} href={`#${groupId(g.status)}`}>
+        <a key={g.status} class={`stat-card ${groupColor(i)}`} href={`#${groupId(g.status, i)}`}>
           <span class="stat-value"><AnimatedValue value={g.items.length} /></span>
           <span class="stat-label">{g.status}</span>
         </a>
@@ -162,7 +172,7 @@ export function BoardList({ data, selectedKey, onSelect, board }:
         const items = g.items.filter(board.match);
         if (!items.length) return null;
         return (
-          <section key={g.status} id={groupId(g.status)} class="pr-section">
+          <section key={g.status} id={groupId(g.status, data.groups.indexOf(g))} class="pr-section">
             <div class="pr-section-header">
               <span class={`pr-section-dot ${groupColor(data.groups.indexOf(g))}`} aria-hidden="true" />
               <span class="pr-section-title">{g.status}</span>

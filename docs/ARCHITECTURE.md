@@ -126,7 +126,7 @@ Writes go through a temp file (`state.json.tmp`) and `renameSync`, so a crash mi
 
 ## Grouping and attention
 
-The board is grouped by Jira status and nothing else (#171). `statusGroups()` in `classify.ts` makes one group per distinct status among the in-flight cards, merging names that differ only in case or surrounding whitespace, and orders them by `jira.statusOrder` (default New, Assigned, In Progress, Code Review, In Test, Blocked, Need Info). Unlisted statuses follow, alphabetically. Until #171 cards went into workflow buckets (Needs Attention, Self Review, Mergeable, QA Ready and so on) that a manual move could pin; the bucket ladder, pins and the `move`/`unpin` actions are gone, and the attention signals live only in the TODO queue and the row pills.
+The board is grouped by Jira status and nothing else (#171). `statusGroups()` in `classify.ts` makes one group per distinct status among the in-flight cards, merging names that differ only in case or surrounding whitespace (labelled with the matching `statusOrder` entry, else the first card's trimmed spelling; an empty status becomes a last `(no status)` group), and orders them by `jira.statusOrder` (default New, To Do, Assigned, In Progress, Code Review, In Review, In Test, Blocked, Need Info). Unlisted statuses follow, alphabetically. Until #171 cards went into workflow buckets (Needs Attention, Self Review, Mergeable, QA Ready and so on) that a manual move could pin; the bucket ladder, pins and the `move`/`unpin` actions are gone, and the attention signals live only in the TODO queue and the row pills.
 
 Before grouping, `classifyCards` in `refresh.ts` sorts each card:
 

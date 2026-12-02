@@ -1,5 +1,5 @@
 import { test, expect } from 'vitest';
-import { classifyCard, isTodo, isDone, isCanceled, isBlocked, isInReview, sameStatus, primaryStatus, isPreTest, statusGroups, DEFAULT_STATUS_ORDER } from './classify.ts';
+import { classifyCard, isTodo, isDone, isCanceled, isBlocked, isInReview, sameStatus, primaryStatus, isPreTest, statusGroups, DEFAULT_STATUS_ORDER, NO_STATUS } from './classify.ts';
 import type { Card, Pr, CardState, JiraStatuses, Item } from './types.ts';
 
 const statuses: JiraStatuses = { todo: 'To Do', inTest: 'In Test', done: 'Done', canceled: 'Canceled' };
@@ -443,15 +443,24 @@ const item = (key: string, jiraStatus: string): Item => ({
 test('statusGroups: configured order first, unlisted statuses after alphabetically, case and padding merged', () => {
   const items = [item('A-1', 'Zeta'), item('A-2', 'In Test'), item('A-3', 'alpha'), item('A-4', 'in progress '), item('A-5', 'In Progress'), item('A-6', 'In test')];
   const groups = statusGroups(items, ['In Progress', 'In Test']);
-  expect(groups.map(g => g.status)).toEqual(['in progress ', 'In Test', 'alpha', 'Zeta']);
+  // Listed statuses take the configured spelling, whichever card came first.
+  expect(groups.map(g => g.status)).toEqual(['In Progress', 'In Test', 'alpha', 'Zeta']);
   // Item order within a group is the input order.
   expect(groups.map(g => g.items.map(i => i.key))).toEqual([['A-4', 'A-5'], ['A-2', 'A-6'], ['A-3'], ['A-1']]);
   expect(statusGroups([])).toEqual([]);
 });
 
 test('statusGroups: the default order follows the tracker workflow', () => {
-  const statusesIn = ['Need Info', 'Blocked', 'Code Review', 'New', 'In Test', 'Assigned', 'In Progress', 'Backlog'];
+  const statusesIn = ['Need Info', 'Blocked', 'In Review', 'Code Review', 'New', 'In Test', 'To Do', 'Assigned', 'In Progress', 'Backlog'];
   expect(statusGroups(statusesIn.map((st, i) => item(`A-${i}`, st))).map(g => g.status)).toEqual([...DEFAULT_STATUS_ORDER, 'Backlog']);
+});
+
+// #171 review: an empty status made a "" group, and an unlisted status kept
+// whatever padding its first card had.
+test('statusGroups: empty status is a last "(no status)" group; unlisted labels are trimmed', () => {
+  const groups = statusGroups([item('A-1', ''), item('A-2', ' Zed '), item('A-3', '  '), item('A-4', 'zed'), item('A-5', 'New')]);
+  expect(groups.map(g => [g.status, g.items.map(i => i.key)])).toEqual([['New', ['A-5']], ['Zed', ['A-2', 'A-4']], [NO_STATUS, ['A-1', 'A-3']]]);
+  expect(NO_STATUS).toBe('(no status)');
 });
 
 // PR #137 review: pruning drops a long-Done card's reachedTestAt, so a card

@@ -52,10 +52,11 @@ test('groups follow jira.statusOrder, then the remaining statuses alphabetically
   ];
   const p = buildSnapshot({ cards, prs: [], state: emptyState(), config, errors: {} });
   expect(keysByStatus(p)).toEqual([
-    ['Assigned', ['PROJ-5']], ['In Progress', ['PROJ-2', 'PROJ-6']], ['Code Review', ['PROJ-1']], ['Blocked', ['PROJ-3']], ['To Do', ['PROJ-4']],
+    ['To Do', ['PROJ-4']], ['Assigned', ['PROJ-5']], ['In Progress', ['PROJ-2', 'PROJ-6']], ['Code Review', ['PROJ-1']], ['Blocked', ['PROJ-3']],
   ]);
   const custom = buildSnapshot({ cards, prs: [], state: emptyState(), config: { ...config, jira: { ...config.jira, statusOrder: ['Blocked', 'code review'] } }, errors: {} });
-  expect(custom.groups.map(g => g.status)).toEqual(['Blocked', 'Code Review', 'Assigned', 'In Progress', 'To Do']);
+  // A listed status is labelled as configured.
+  expect(custom.groups.map(g => g.status)).toEqual(['Blocked', 'code review', 'Assigned', 'In Progress', 'To Do']);
 });
 
 test('a To Do card is grouped; a Done card with a merged PR lands in doneCards + celebration once, and still logs the PR', () => {

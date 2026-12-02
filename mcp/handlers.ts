@@ -56,13 +56,15 @@ export interface RefreshSummary {
 export async function doRefresh(ctx: Ctx): Promise<RefreshSummary | ErrorShape> {
   const payload = await opRefresh(ctx);
   if ('error' in payload) return payload;
-  const counts = Object.fromEntries(payload.groups.map(g => [g.status, g.items.length]));
+  // `?? []`: a pre-#171 server still running through an upgrade sends buckets.
+  const counts = Object.fromEntries((payload.groups ?? []).map(g => [g.status, g.items.length]));
   return { counts, errors: payload.errors, newlyDone: payload.newlyDone };
 }
 
 export interface ActionShape {
   ok: true;
-  jiraStatus: string | null;
+  // Absent when a pre-#171 server answered (see OpActionResult).
+  jiraStatus?: string | null;
 }
 
 export async function ackCard(ctx: Ctx & { key: string; reason?: string }): Promise<ActionShape | ErrorShape> {

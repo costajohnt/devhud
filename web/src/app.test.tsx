@@ -256,9 +256,20 @@ async function settle() {
   for (let i = 0; i < 5; i++) await act(async () => {});
 }
 
-test('a successful ack is announced in the live region', async () => {
-  vi.stubGlobal('fetch', vi.fn(() => Promise.resolve({ ok: true, json: () => Promise.resolve(snap({ groups: inProgress(item()) })) })));
+// #171 review: To Do and Blocked cards have nothing to ack, and a stray
+// click would still advance the seen horizons.
+test('Acknowledge is offered only when the card has something to acknowledge', () => {
   act(() => { es().emit(snap({ groups: inProgress(item()) })); });
+  selectFirstRow();
+  expect(host.querySelector('.action-bar')).toBeNull();
+
+  act(() => { es().emit(snap({ updatedAt: '2026-08-01T00:05:00Z', groups: inProgress(item({ newComments: [{ source: 'jira', author: 'qa', body: 'b', createdAt: null }] })) })); });
+  expect([...host.querySelectorAll('.action-bar button')].map(b => b.textContent)).toEqual(['Acknowledge']);
+});
+
+test('a successful ack is announced in the live region', async () => {
+  vi.stubGlobal('fetch', vi.fn(() => Promise.resolve({ ok: true, json: () => Promise.resolve(snap({ groups: inProgress(item({ attention: ['ci_failing'] })) })) })));
+  act(() => { es().emit(snap({ groups: inProgress(item({ attention: ['ci_failing'] })) })); });
   selectFirstRow();
   const announcer = host.querySelector('.action-announcer')!;
 
@@ -274,7 +285,7 @@ test('a successful ack is announced in the live region', async () => {
 
 test('a failed action is not announced as a success', async () => {
   vi.stubGlobal('fetch', vi.fn(() => Promise.resolve({ ok: false, status: 500, json: () => Promise.resolve({ error: 'boom' }) })));
-  act(() => { es().emit(snap({ groups: inProgress(item()) })); });
+  act(() => { es().emit(snap({ groups: inProgress(item({ attention: ['ci_failing'] })) })); });
   selectFirstRow();
   const ackBtn = [...host.querySelectorAll('button')].find(b => b.textContent === 'Acknowledge')!;
   await act(async () => { ackBtn.dispatchEvent(new Event('click', { bubbles: true })); });
@@ -288,7 +299,7 @@ test('a failed action surfaces a dismissable error banner', async () => {
   }));
   vi.stubGlobal('fetch', fetchSpy);
 
-  act(() => { es().emit(snap({ groups: inProgress(item()) })); });
+  act(() => { es().emit(snap({ groups: inProgress(item({ attention: ['ci_failing'] })) })); });
   selectFirstRow();
   const ackBtn = [...host.querySelectorAll('button')].find(b => b.textContent === 'Acknowledge')!;
   await act(async () => { ackBtn.dispatchEvent(new Event('click', { bubbles: true })); });

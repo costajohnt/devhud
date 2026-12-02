@@ -54,7 +54,9 @@ export function formatStatus(payload: Snapshot): string {
     return 'No data yet — run `devhud refresh` to fetch a snapshot.';
   }
   const lines: string[] = [];
-  for (const g of payload.groups) {
+  // A pre-#171 server (still running through an upgrade) sends buckets, not
+  // groups; print the Done line rather than crash.
+  for (const g of payload.groups ?? []) {
     lines.push(`${g.status} (${g.items.length}):`);
     for (const item of g.items) {
       lines.push(`  ${item.key}  ${item.summary}${item.attention.length ? `  [${item.attention.join(', ')}]` : ''}`);
@@ -235,7 +237,9 @@ export async function run(argv: string[], { config, statePath, configPath, probe
       return { code: 'error' in result ? 1 : 0, out, err };
     }
     if ('error' in result) return { code: 1, out: '', err: [err, `Error: ${result.error}`].join('\n') };
-    const out = result.jiraStatus ? `${key}: acknowledged (${result.jiraStatus})` : `${key}: not currently on the board`;
+    // undefined: a pre-#171 server answered (see OpActionResult).
+    const out = result.jiraStatus ? `${key}: acknowledged (${result.jiraStatus})`
+      : result.jiraStatus === undefined ? `${key}: acknowledged` : `${key}: not currently on the board`;
     return { code: 0, out, err };
   }
 

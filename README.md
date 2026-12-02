@@ -31,7 +31,7 @@ Charts and the Recent Activity feed round out the board with PR lifecycle trends
 
   Within a priority, whatever has waited longest is first. **Open** takes you to the PR or card; **Done** dismisses that one entry and leaves the card's others. Entries also clear on their own when the underlying thing does (CI goes green, you reply on the Jira card, the PR merges, you submit the review). A dismissed review request comes back if the PR changes again. The tab title shows the count, and the 🔕 bell turns on a desktop notification for each new entry. `devhud todo` and the `todo_list` MCP tool read the same queue.
 - **Live updates**: the server refreshes Jira/GitHub on its own schedule (`refreshIntervalSeconds` in `config.json`, default 120) and pushes every new snapshot to open tabs over Server-Sent Events (`GET /api/events`) — leave it on a screen and it stays current, no clicking refresh, and N open tabs still cost one API sweep. Acks in one tab appear in every other tab immediately.
-- **Status groups**: one group per Jira status, ordered by `jira.statusOrder` (default New, Assigned, In Progress, Code Review, In Test, Blocked, Need Info). Statuses not in the list follow it alphabetically. Each card shows its key, title, fix version and a compact PR badge (draft/open/merged, CI, review). Grouping is the card's Jira status and nothing else; the TODO queue is where the attention signals live.
+- **Status groups**: one group per Jira status, ordered by `jira.statusOrder` (default New, To Do, Assigned, In Progress, Code Review, In Review, In Test, Blocked, Need Info). Statuses not in the list follow it alphabetically. Each card shows its key, title, fix version and a compact PR badge (draft/open/merged, CI, review). Grouping is the card's Jira status and nothing else; the TODO queue is where the attention signals live.
 - **Attention pills**: a card with a queue reason (CI failing, a merged PR whose card isn't yet In Test/Done, new comments, missing QA instructions or fix version) wears a pill on its row. Pills never move a card.
 - **Charts**: a Monthly Activity line chart (Opened/Merged/Closed) and a Top Repos stacked bar chart (Active/Merged/Closed), built from the full PR lifecycle log.
 - **Activity groups**: a Recent Activity feed grouped by Merged, Closed, and Comments over the last 7 days.
@@ -276,8 +276,9 @@ Acknowledgements are stored locally in `data/state.json`. Jira and GitHub are re
 ## Status groups
 
 - The board has one group per distinct Jira status among your in-flight cards, including To Do and Blocked. Canceled cards are left off; Done cards go to the collapsed Done section and the `/done` page.
-- Group order comes from `jira.statusOrder`, default New, Assigned, In Progress, Code Review, In Test, Blocked, Need Info. Unlisted statuses go after the listed ones, alphabetically.
-- Status names are compared case-insensitively and ignoring surrounding whitespace, since a Jira status name is free text an admin can re-case. Two cards whose statuses differ only in case share a group.
+- Group order comes from `jira.statusOrder`, default New, To Do, Assigned, In Progress, Code Review, In Review, In Test, Blocked, Need Info. Unlisted statuses go after the listed ones, alphabetically.
+- Status names are compared case-insensitively and ignoring surrounding whitespace, since a Jira status name is free text an admin can re-case. Two cards whose statuses differ only in case share a group, labelled with the `jira.statusOrder` spelling when the status is listed there.
+- The detail panel offers **Acknowledge** only on a card with something to acknowledge (an attention reason or unread comments).
 - To Do cards with no PR and Blocked cards are grouped but never raise TODO entries, as before.
 
 ## Upgrading an existing checkout
@@ -288,6 +289,11 @@ npm ci && (cd web && npm ci)                          # only if a lockfile chang
 npm run build                                         # only if you npm-linked the devhud bin (it runs dist/)
 ./bin/start.sh                                        # or reload the launchd agent
 ```
+
+After upgrading, reload any open dashboard tabs and restart MCP clients
+(Claude sessions using `devhud-mcp`). Releases sometimes change the snapshot
+shape (the switch from buckets to status groups did), and an old tab or MCP
+process keeps running the code it loaded.
 
 `data/state.json` is gitignored, so it is per-machine and a pull never touches
 it. Most changes need nothing more than the above. When one *does* need a

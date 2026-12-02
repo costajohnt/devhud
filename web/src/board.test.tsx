@@ -206,11 +206,40 @@ test('a card missing QA instructions wears a pill', () => {
   expect([...host.querySelectorAll('.pill')].map(p => p.textContent)).toEqual(['No QA Instructions']);
 });
 
+// #171 review: "In Test" and "In-Test" slugged to the same anchor, and an
+// all-emoji status to "status--".
+test('section anchors stay unique when statuses slug alike', () => {
+  mountList(data({ 'In Test': [item()], 'In-Test': [item({ key: 'P-2' })], '🚧': [item({ key: 'P-3' })] }));
+  expect([...host.querySelectorAll('section.pr-section')].map(s => s.id)).toEqual(['status-0-in-test', 'status-1-in-test', 'status-2']);
+});
+
+// #171 review: a filter on a status that left the board showed an empty
+// board under a blank select.
+test('a status filter whose group disappears or is re-cased falls back sensibly', () => {
+  let d = data({ 'In Progress': [item()], 'Code Review': [item({ key: 'P-2' })] });
+  function Harness() { board = useBoardFilter(d); return h(BoardFilterBar, { board }); }
+  host = document.createElement('div');
+  act(() => { render(h(Harness, null), host); });
+  act(() => { board.setStatusFilter('In Progress'); });
+  expect(board.shown).toBe(1);
+
+  d = data({ 'in progress': [item()], 'Code Review': [item({ key: 'P-2' })] });
+  act(() => { render(h(Harness, null), host); });
+  expect(board.statusFilter).toBe('in progress');
+  expect(board.shown).toBe(1);
+  expect(host.querySelector<HTMLSelectElement>('select[aria-label="Filter by status"]')!.value).toBe('in progress');
+
+  d = data({ 'Code Review': [item({ key: 'P-2' })] });
+  act(() => { render(h(Harness, null), host); });
+  expect(board.statusFilter).toBe('all');
+  expect(board.shown).toBe(1);
+});
+
 test('groups render in the order the server sent them, one section each', () => {
   mountList(data({ 'Code Review': [item({ key: 'P-2' })], 'In Progress': [item({ key: 'P-1' }), item({ key: 'P-3' })] }));
   const sections = [...host.querySelectorAll('section.pr-section')];
   expect(sections.map(s => s.querySelector('.pr-section-title')!.textContent)).toEqual(['Code Review', 'In Progress']);
-  expect(sections.map(s => s.id)).toEqual(['status-code-review', 'status-in-progress']);
+  expect(sections.map(s => s.id)).toEqual(['status-0-code-review', 'status-1-in-progress']);
   expect(sections[1]!.querySelector('.pr-section-count')!.textContent).toBe('2');
 });
 
@@ -240,8 +269,8 @@ test('stat cards: one per group linking to its section, then Done', () => {
 
   const cards = [...host.querySelectorAll('.stat-card')];
   expect(cards.map(c => c.querySelector('.stat-label')!.textContent)).toEqual(['In Progress', 'Code Review', 'Done', 'Filed by me']);
-  expect(cards[0]!.getAttribute('href')).toBe('#status-in-progress');
-  expect(cards[1]!.getAttribute('href')).toBe('#status-code-review');
+  expect(cards[0]!.getAttribute('href')).toBe('#status-0-in-progress');
+  expect(cards[1]!.getAttribute('href')).toBe('#status-1-code-review');
 });
 
 test('the Filed by me stat card always links to /filed', () => {
