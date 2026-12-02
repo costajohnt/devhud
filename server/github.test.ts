@@ -607,7 +607,7 @@ test('ciBaseVerdict marks only a still-running base as pending', () => {
 // still flagged a pre-existing failure for the whole base run. End to end:
 const statuses = { todo: 'To Do', inTest: 'In Test', done: 'Done', canceled: 'Canceled' };
 const jiraCard: Card = { key: 'PROJ-1', status: 'In Progress', myAccountId: 'me', comments: [], summary: '', description: '', url: '', createdAt: null, updatedAt: null };
-const cardState: CardState = { lastSeenPr: null, lastSeenJira: null, override: null, overrideAt: null };
+const cardState: CardState = { lastSeenPr: null, lastSeenJira: null };
 const classifyNode = (baseRollup: unknown) => classifyCard({
   card: jiraCard, cs: cardState, statuses, username: 'me',
   pr: mapPr(gqlPr({
@@ -619,19 +619,16 @@ const classifyNode = (baseRollup: unknown) => classifyCard({
 test('mapPr -> classifyCard: a failure already red on a finished base does not flag', () => {
   const r = classifyNode(rollup({ test: 'FAILURE' }));
   expect(r.attention).not.toContain('ci_failing');
-  expect(r.bucket).toBe('waiting_review');
 });
 
 test('mapPr -> classifyCard: a still-running base does not flag', () => {
   const r = classifyNode({ state: 'PENDING', contexts: { nodes: [{ name: 'test', conclusion: null }] } });
   expect(r.attention).not.toContain('ci_failing');
-  expect(r.bucket).toBe('waiting_review');
 });
 
 test('mapPr -> classifyCard: a new failure on a finished base, or no base data, still flags', () => {
   expect(classifyNode(rollup({ test: 'SUCCESS' })).attention).toContain('ci_failing');
   expect(classifyNode(null).attention).toContain('ci_failing');
-  expect(classifyNode(null).bucket).toBe('needs_attention');
 });
 
 test('mapPr sets ciNewFailures only on an open failing PR', () => {

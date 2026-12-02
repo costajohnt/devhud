@@ -15,7 +15,6 @@ import { join, dirname, extname } from 'node:path';
 import { CONFIG_PATH, STATE_PATH } from './paths.ts';
 import { fileURLToPath } from 'node:url';
 import { loadConfig, qualifyRepo } from './config.ts';
-import { BUCKETS } from './actions.ts';
 import { opSnapshot, opRefresh, opAction, opWrite } from './ops.ts';
 import { probeDevhud, readApiToken } from './transport.ts';
 import type { Config, Snapshot } from './types.ts';
@@ -30,8 +29,6 @@ Usage:
   devhud ack <KEY> [reason] [--json]   Acknowledge a card's attention flags, or one TODO entry
                                        PR-only entries take the PR ref and a reason:
                                        devhud ack owner/repo#12 review_requested
-  devhud move <KEY> <bucket> [--json]  Pin a card to a bucket (${BUCKETS.join('|')})
-  devhud unpin <KEY> [--json]          Release a pin, returning the card to the classifier
   devhud transition <KEY> <status...> [--json]  Transition a Jira card to a workflow status
   devhud comment <KEY> <text...> [--json]       Comment on a Jira card
   devhud pr-comment <repo#num> <text...> [--json]  Comment on a GitHub PR (bare repo names get github.org)
@@ -56,18 +53,16 @@ export function formatStatus(payload: Snapshot): string {
   if (!payload.updatedAt) {
     return 'No data yet — run `devhud refresh` to fetch a snapshot.';
   }
-  const b = payload.buckets;
-  const lines = [
-    `Needs Attention: ${b.needs_attention.length}  In Progress: ${b.in_progress.length}  ` +
-      `Self Review: ${b.self_review.length}  Waiting in Review: ${b.waiting_review.length}  Mergeable: ${b.mergeable.length}  QA Ready: ${b.qa_ready.length}  In QA: ${b.in_qa.length}`,
-    `Todo: ${payload.todo.length}  Blocked: ${payload.blocked.length}  Done: ${payload.doneTotal}`,
-  ];
-  if (b.needs_attention.length) {
-    lines.push('', 'Needs Attention:');
-    for (const item of b.needs_attention) {
-      lines.push(`  ${item.key}  ${item.summary}  [${item.attention.join(', ')}]`);
+  const lines: string[] = [];
+  // A pre-#171 server (still running through an upgrade) sends buckets, not
+  // groups; print the Done line rather than crash.
+  for (const g of payload.groups ?? []) {
+    lines.push(`${g.status} (${g.items.length}):`);
+    for (const item of g.items) {
+      lines.push(`  ${item.key}  ${item.summary}${item.attention.length ? `  [${item.attention.join(', ')}]` : ''}`);
     }
   }
+  lines.push(`Done: ${payload.doneTotal}`);
   return lines.join('\n');
 }
 
@@ -231,33 +226,20 @@ export async function run(argv: string[], { config, statePath, configPath, probe
     return { code: 0, out, err };
   }
 
-  if (cmd === 'ack' || cmd === 'move' || cmd === 'unpin') {
-    const key = rest[0];
-    const bucket = cmd === 'move' ? rest[1] : undefined;
-    const reason = cmd === 'ack' ? rest[1] : undefined;
-    if (!key || (cmd === 'move' && !bucket)) {
-      const usage = `usage: devhud ${cmd} <KEY>${cmd === 'move' ? ' <bucket>' : ''}`;
-      return { code: 1, out: '', err: [err, usage].join('\n') };
-    }
+  if (cmd === 'ack') {
+    const [key, reason] = rest;
+    if (!key) return { code: 1, out: '', err: [err, 'usage: devhud ack <KEY> [reason]'].join('\n') };
 
-    const result = await opAction(ctx, { type: cmd, key, bucket, reason });
+    const result = await opAction(ctx, { type: cmd, key, reason });
 
     if (values.json) {
-      const out = JSON.stringify(
-        'error' in result
-          ? { ok: false, key, error: result.error }
-          : { ok: true, key, bucket: result.bucket, ...(cmd === 'unpin' ? { wasPinned: result.wasPinned ?? false } : {}) },
-      );
+      const out = JSON.stringify('error' in result ? { ok: false, key, error: result.error } : { ok: true, key, jiraStatus: result.jiraStatus });
       return { code: 'error' in result ? 1 : 0, out, err };
     }
     if ('error' in result) return { code: 1, out: '', err: [err, `Error: ${result.error}`].join('\n') };
-    // Unpinning a card that wasn't pinned is a no-op worth naming, rather
-    // than reporting a move that didn't really happen.
-    if (cmd === 'unpin' && result.wasPinned === false) {
-      const out = result.bucket ? `${key}: was not pinned (in ${result.bucket})` : `${key}: was not pinned`;
-      return { code: 0, out, err };
-    }
-    const out = result.bucket ? `${key} -> ${result.bucket}` : `${key}: not currently on the board`;
+    // undefined: a pre-#171 server answered (see OpActionResult).
+    const out = result.jiraStatus ? `${key}: acknowledged (${result.jiraStatus})`
+      : result.jiraStatus === undefined ? `${key}: acknowledged` : `${key}: not currently on the board`;
     return { code: 0, out, err };
   }
 

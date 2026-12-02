@@ -390,8 +390,8 @@ const mergedRef = (key: string, number = 1): PrRef => ({
 const liveStatus = (status = 'In Progress', statusCategory: Card['statusCategory'] = 'indeterminate') =>
   vi.fn().mockResolvedValue({ status, statusCategory });
 
-// Build a minimal State with one card in the needs_attention bucket with
-// merged_not_in_test in its attention list.
+// Build a minimal State with one In Progress card with merged_not_in_test
+// in its attention list.
 function stateWithMergedCard(key: string, ackedReasons?: string[]): State {
   const state = emptyState();
   const snap = emptySnapshot();
@@ -401,7 +401,6 @@ function stateWithMergedCard(key: string, ackedReasons?: string[]): State {
     jiraStatus: 'In Progress',
     jiraUrl: `https://x.atlassian.net/browse/${key}`,
     fixVersions: [],
-    bucket: 'needs_attention',
     attention: ['merged_not_in_test'],
     newComments: [],
     comments: [],
@@ -409,13 +408,11 @@ function stateWithMergedCard(key: string, ackedReasons?: string[]): State {
     createdAt: null,
     updatedAt: null,
     daysSinceActivity: null,
-    pinned: false,
-    pinnedAt: null,
   };
-  snap.buckets.needs_attention.push(item);
+  snap.groups.push({ status: 'In Progress', items: [item] });
   state.snapshot = snap;
   if (ackedReasons) {
-    state.cards[key] = { lastSeenPr: null, lastSeenJira: null, override: null, overrideAt: null, ackedReasons };
+    state.cards[key] = { lastSeenPr: null, lastSeenJira: null, ackedReasons };
   }
   return state;
 }
@@ -475,7 +472,6 @@ test('autoTransitionMergedCards: transition throwing is caught, other cards stil
     jiraStatus: 'In Progress',
     jiraUrl: 'https://x.atlassian.net/browse/PROJ-2',
     fixVersions: [],
-    bucket: 'needs_attention',
     attention: ['merged_not_in_test'],
     newComments: [],
     comments: [],
@@ -483,10 +479,8 @@ test('autoTransitionMergedCards: transition throwing is caught, other cards stil
     createdAt: null,
     updatedAt: null,
     daysSinceActivity: null,
-    pinned: false,
-    pinnedAt: null,
   };
-  state.snapshot!.buckets.needs_attention.push(item2);
+  state.snapshot!.groups[0]!.items.push(item2);
 
   let callCount = 0;
   const transitionCardFn = vi.fn().mockImplementation(() => {
@@ -546,7 +540,7 @@ test('autoTransitionMergedCards: degraded snapshot (Jira or GitHub error) skips 
 test('autoTransitionMergedCards: a To Do card is never transitioned', async () => {
   // Item status name alone.
   const byName = stateWithMergedCard('PROJ-1');
-  byName.snapshot!.buckets.needs_attention[0]!.jiraStatus = 'To Do';
+  byName.snapshot!.groups[0]!.items[0]!.jiraStatus = 'To Do';
   // Status from lastCards: To Do category under another name.
   const byCategory = stateWithMergedCard('PROJ-1');
   byCategory.lastCards = [{ key: 'PROJ-1', summary: '', status: 'In Progress', statusCategory: 'new', description: '', url: '', createdAt: null, updatedAt: null, myAccountId: 'id', comments: [] }];
@@ -561,7 +555,7 @@ test('autoTransitionMergedCards: a To Do card is never transitioned', async () =
 test('autoTransitionMergedCards: In Test and post-In-Test statuses are never transitioned', async () => {
   for (const status of ['In Test', 'Ready for Release', 'QA Passed']) {
     const state = stateWithMergedCard('PROJ-1');
-    state.snapshot!.buckets.needs_attention[0]!.jiraStatus = status;
+    state.snapshot!.groups[0]!.items[0]!.jiraStatus = status;
     const transitionCardFn = vi.fn();
     await autoTransitionMergedCards({ state, loadConfigFn: () => baseAutoConfig, transitionCardFn });
     expect(transitionCardFn).not.toHaveBeenCalled();
@@ -572,7 +566,7 @@ test('autoTransitionMergedCards: review status is allowed', async () => {
   const restore = silence();
   try {
     const state = stateWithMergedCard('PROJ-1');
-    state.snapshot!.buckets.needs_attention[0]!.jiraStatus = 'Code Review';
+    state.snapshot!.groups[0]!.items[0]!.jiraStatus = 'Code Review';
     const transitionCardFn = vi.fn().mockResolvedValue({ transitionedTo: 'In Test' });
     const result = await autoTransitionMergedCards({ state, loadConfigFn: () => baseAutoConfig, transitionCardFn, getIssueStatusFn: liveStatus('code review') });
     expect(result).toEqual({ attempted: 1, succeeded: 1, failed: 0 });
@@ -601,7 +595,7 @@ test('autoTransitionMergedCards: fires at most once per (card, merged PR), succe
     expect(fail).toHaveBeenCalledOnce();
 
     // A different merged PR on the same card is a new event.
-    state.snapshot!.buckets.needs_attention[0]!.pr = mergedRef('PROJ-1', 7);
+    state.snapshot!.groups[0]!.items[0]!.pr = mergedRef('PROJ-1', 7);
     await autoTransitionMergedCards({ state, loadConfigFn: () => baseAutoConfig, transitionCardFn: ok, getIssueStatusFn: liveStatus() });
     expect(ok).toHaveBeenCalledTimes(2);
   } finally { restore(); }
@@ -622,7 +616,7 @@ test('autoTransitionMergedCards: QA-rejected card (end-to-end through buildSnaps
     // Card In Test (moved by hand), then QA rejects back to In Progress.
     await tick('In Test');
     await tick('In Progress');
-    expect(state.snapshot!.buckets.needs_attention).toHaveLength(0);
+    expect(state.snapshot!.groups.flatMap(g => g.items).flatMap(i => i.attention)).not.toContain('merged_not_in_test');
     const transitionCardFn = vi.fn();
     await autoTransitionMergedCards({ state, loadConfigFn: () => cfg, transitionCardFn });
     expect(transitionCardFn).not.toHaveBeenCalled();

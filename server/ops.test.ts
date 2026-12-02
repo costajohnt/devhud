@@ -54,11 +54,9 @@ test('opWrite direct mode: successful external write + blocked save returns ok w
   expect(result).toHaveProperty('saveBlockedError', expect.stringContaining('appears to be running'));
 });
 
-// The via-server branch used to collapse every non-'move' action to
-// { type: 'ack' }, so an unpin issued through a running server silently
-// acknowledged the card instead — advancing the seen horizon and leaving the
-// pin in place, while direct mode did the right thing. The two transports
-// are supposed to be indistinguishable.
+// The via-server branch used to collapse every action but one to
+// { type: 'ack' }; the two transports are supposed to be indistinguishable,
+// so the type and reason go through as given.
 test('opAction via server forwards the action type instead of falling back to ack', async () => {
   const statePath = join(mkdtempSync(join(tmpdir(), 'jd-ops-type-')), 'state.json');
   saveState(statePath, emptyState());
@@ -72,14 +70,14 @@ test('opAction via server forwards the action type instead of falling back to ac
     if (init?.body) bodies.push(JSON.parse(init.body));
     return Promise.resolve({
       ok: true, status: 200, headers: { get: () => null },
-      json: async () => ({ ok: true, bucket: 'in_progress', wasPinned: true }),
+      json: async () => ({ ok: true, jiraStatus: 'In Progress' }),
     });
   }));
 
-  const result = await opAction({ config, statePath, viaServer: true }, { type: 'unpin', key: 'PROJ-1' });
+  const result = await opAction({ config, statePath, viaServer: true }, { type: 'ack', key: 'PROJ-1', reason: 'ci_failing' });
 
-  expect(bodies).toEqual([{ type: 'unpin', key: 'PROJ-1' }]);
-  expect(result).toMatchObject({ ok: true, bucket: 'in_progress', wasPinned: true });
+  expect(bodies).toEqual([{ type: 'ack', key: 'PROJ-1', reason: 'ci_failing' }]);
+  expect(result).toEqual({ ok: true, jiraStatus: 'In Progress' });
 });
 
 // Audit 2026-10-30 M1: a listener on config.port is not devhud unless a live

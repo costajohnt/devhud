@@ -1,5 +1,5 @@
 // Write-back to Jira/GitHub: the only code in devhud that mutates
-// external systems. Everything else (refresh, ack, move) is read-only or
+// external systems. Everything else (refresh, ack) is read-only or
 // local-only. Plain fetch, same shape as jira.ts/github.ts — no deps,
 // 30s timeouts, throws Error on a non-2xx response.
 //
@@ -9,7 +9,7 @@
 // path (POST /api/write, the CLI's transition/comment/pr-comment commands,
 // the MCP write tools) goes through performWrite() so the gate and the
 // post-write refresh can't drift between callers, mirroring applyAction's
-// role for ack/move.
+// role for ack.
 import { refresh } from './refresh.ts';
 import { loadConfig, qualifyRepo } from './config.ts';
 import { resolveIdentity } from './github.ts';
@@ -401,11 +401,9 @@ export async function autoTransitionMergedCards({ state, configPath, loadConfigF
   const lastPrs = new Map((state.lastPrs ?? []).map(p => [`${p.repo}#${p.number}`, p]));
   const ledger = (state.autoTransitioned ??= {});
 
-  // Cards flagged merged_not_in_test are always routed to needs_attention
-  // (it is a ROUTING_REASON in classify.ts). Items in attention have already
-  // had acked reasons filtered out by classifyCard, but the spec asks for an
-  // explicit ack check here too — belt-and-braces.
-  const candidates = snapshot.buckets.needs_attention.filter(item => {
+  // Items have already had acked reasons filtered out by classifyCard, but
+  // the spec asks for an explicit ack check here too — belt-and-braces.
+  const candidates = snapshot.groups.flatMap(g => g.items).filter(item => {
     if (!item.attention.includes('merged_not_in_test')) return false;
     // Same project scope check performWrite applies to transitions.
     if (!item.key.startsWith(`${config.jira.projectKey}-`)) return false;

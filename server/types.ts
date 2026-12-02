@@ -1,5 +1,5 @@
 // Shared types for server/ and mcp/. Mirrors web/src/types.ts's payload
-// shapes (Bucket, Item, DashboardData and friends) so the two sides agree,
+// shapes (Item, DashboardData and friends) so the two sides agree,
 // but is defined independently rather than imported across packages: web/
 // is a separate Vite/tsc project with its own tsconfig (DOM lib, JSX), and
 // server/mcp run under plain Node with native type stripping (no build
@@ -50,6 +50,10 @@ export interface JiraConfig {
   projectKey: string;
   accountId: string;
   statuses: JiraStatuses;
+  // Board group order, first to last (#171). Matched like every status name
+  // (sameStatus); statuses not listed follow, alphabetically. Optional:
+  // DEFAULT_STATUS_ORDER in classify.ts applies when absent.
+  statusOrder?: string[];
 }
 
 // One GitHub credential set, covering a specific list of fully-qualified repos
@@ -92,7 +96,7 @@ export interface Config {
   // the server applies DEFAULT_REFRESH_INTERVAL_SECONDS when absent.
   refreshIntervalSeconds?: number;
   // Comment authors (case-insensitive substring match) whose comments never
-  // trigger Needs Attention triage and never enter the actionable New
+  // raise a comment reason and never enter the actionable New
   // Comments queue — e.g. the user themselves ('John') and the Rovo agent.
   // They remain visible in the full activity history. Defaults in loadConfig.
   ignoreAuthors?: string[];
@@ -166,7 +170,7 @@ export interface Pr {
   ciStatus: CiStatus;
   // Only set while ciStatus is 'failing': the failed checks that are not also
   // failing on the base branch. [] = all pre-existing, so not this PR's fault
-  // and not a Needs Attention reason; undefined = unknown, keep flagging (#79)
+  // and not a ci_failing reason; undefined = unknown, keep flagging (#79)
   // unless ciBasePending says why it is unknown.
   ciNewFailures?: string[];
   // Set while ciStatus is 'failing' and the base branch's CI is still running,
@@ -197,8 +201,6 @@ export interface Pr {
 
 // --- Board / snapshot payload (mirrors web/src/types.ts) ---
 
-export type Bucket = 'needs_attention' | 'in_progress' | 'self_review' | 'waiting_review' | 'mergeable' | 'qa_ready' | 'in_qa';
-
 export interface NewComment {
   source: 'github' | 'jira';
   author: string;
@@ -215,7 +217,7 @@ export interface PrRef {
   ciStatus: CiStatus;
   // Only set while ciStatus is 'failing': the failed checks that are not also
   // failing on the base branch. [] = all pre-existing, so not this PR's fault
-  // and not a Needs Attention reason; undefined = unknown, keep flagging (#79)
+  // and not a ci_failing reason; undefined = unknown, keep flagging (#79)
   // unless ciBasePending is set (base CI still running, #86).
   ciNewFailures?: string[];
   ciBasePending?: boolean;
@@ -229,7 +231,6 @@ export interface Item {
   jiraStatus: string;
   jiraUrl: string;
   fixVersions?: string[];
-  bucket: Bucket;
   attention: string[];
   newComments: NewComment[];
   comments: NewComment[];
@@ -237,12 +238,13 @@ export interface Item {
   createdAt: string | null;
   updatedAt: string | null;
   daysSinceActivity: number | null;
-  // Whether a manual pin (CardState.override) is currently holding this card
-  // in its bucket, and when it was set. The client needs `pinned` to know
-  // whether to offer Unpin at all; `pinnedAt` is the first reader `overrideAt`
-  // has ever had — it was stamped on every move and read by nothing.
-  pinned: boolean;
-  pinnedAt: string | null;
+}
+
+// One board group: every active card in one Jira status. Snapshot.groups is
+// ordered by config.jira.statusOrder (classify.ts statusGroups).
+export interface StatusGroup {
+  status: string;
+  items: Item[];
 }
 
 // Someone else's open PR waiting on this user's review. id is the PR ref
@@ -285,13 +287,6 @@ export interface QueueEntry {
   at: string | null;
 }
 
-export interface TodoItem {
-  key: string;
-  summary: string;
-  jiraUrl: string;
-  createdAt: string | null;
-}
-
 // One of the user's open PRs that no card links to. It still feeds the
 // TODO queue (kind 'pr', key "owner/repo#n") from its own PR reasons.
 export interface UnlinkedPr {
@@ -319,7 +314,7 @@ export interface DoneCard {
 }
 
 // A card this user reported (Jira reporter), any project, any status. Drives
-// the Filed page and its stat card; never enters the board buckets.
+// the Filed page and its stat card; never enters the board groups.
 export interface FiledCard {
   key: string;
   summary: string;
@@ -355,18 +350,15 @@ export interface Snapshot {
   // Optional: absent in snapshots persisted before it existed.
   dataAsOf?: string | null;
   errors: { jira: string | null; github: string | null };
-  buckets: Record<Bucket, Item[]>;
-  // Ranked TODO queue derived from buckets (server/queue.ts). Absent in
+  // Every active (not Done, not Canceled) card, one group per Jira status.
+  // Snapshots persisted with the old `buckets` are rebuilt by migrateSnapshot.
+  groups: StatusGroup[];
+  // Ranked TODO queue derived from groups (server/queue.ts). Absent in
   // snapshots persisted before it existed; migrateSnapshot backfills [].
   queue: QueueEntry[];
   // Open PRs requesting this user's review. Absent in older snapshots;
   // migrateSnapshot backfills [].
   reviewRequests: ReviewRequest[];
-  todo: TodoItem[];
-  // Jira "Blocked" cards, split out of the board the same way as todo.
-  // Not a Bucket: the classifier never sees them, and they are not a
-  // drag-and-drop destination.
-  blocked: TodoItem[];
   unlinkedPrs: UnlinkedPr[];
   // Completion is driven by the Jira Done category (a merged PR only means code
   // is ready for QA). A merged PR rides along on its active card's `pr` as
@@ -387,16 +379,10 @@ export interface Snapshot {
 export interface CardState {
   lastSeenPr: string | null;
   lastSeenJira: string | null;
-  override: Bucket | null;
-  overrideAt: string | null;
   // State-based attention reasons (STATE_REASONS in classify.ts) the user
   // acknowledged; classifyCard mutes and prunes these — see the comment
   // there. Optional: absent in pre-existing state files.
   ackedReasons?: string[] | null;
-  // Jira status as of the last refresh. classifyCard compares against it to
-  // spot a status transition and release a stale pin (#53). Optional: absent
-  // in pre-existing state files.
-  lastStatus?: string | null;
   // Last refresh at which the card was seen In Test or in Done (ISO time).
   // merged_not_in_test is suppressed when this is at or after the PR's
   // mergedAt: the card already went through QA for that merge, so being back
@@ -494,10 +480,9 @@ export interface State {
 // --- Action / write-back results ---
 
 export type ActionResult =
-  // wasPinned is unpin-only: it distinguishes "released a pin" from "there
-  // was nothing pinned", so callers can report the no-op honestly instead of
-  // claiming an unpin that didn't change anything.
-  | { ok: true; bucket: Bucket | null; wasPinned?: boolean }
+  // jiraStatus: the acked card's Jira status (its board group), or null when it
+  // is not on the board or the key is a PR ref.
+  | { ok: true; jiraStatus: string | null }
   | { error: string; status?: number };
 
 export interface WriteGateResult {

@@ -1,6 +1,5 @@
-import { useRef, useState } from 'preact/hooks';
-import type { DashboardData, Item, Bucket } from './types.js';
-import { BUCKET_ORDER, BUCKET_LABEL } from './types.js';
+import { useState } from 'preact/hooks';
+import type { DashboardData, Item, PrRef } from './types.js';
 import { AnimatedValue } from './count-up.js';
 
 export const ago = (iso: string | null) => {
@@ -9,11 +8,11 @@ export const ago = (iso: string | null) => {
   return d <= 0 ? 'today' : `${d}d ago`;
 };
 
-// Attention reasons (CI failing, unseen comments) always outrank "Merged" —
-// a merged PR that still needs a look shouldn't hide behind a muted pill.
+// Attention reasons (CI failing, unseen comments, hand-off gaps). PR state
+// and review live in prBadge, so this pill only carries what needs a look.
 function pill(item: Item): { text: string; cls: string } | null {
   // Driven by the PR fact, not the attention flag: acknowledging mutes the
-  // needs_attention nag, but red CI is still red and must stay visible.
+  // queue entry, but red CI is still red and must stay visible.
   if (item.pr?.state === 'open' && item.pr.ciStatus === 'failing') {
     const fresh = item.pr.ciNewFailures;
     if (fresh?.length === 0) return { text: 'CI red on base', cls: 'pill pill--muted' };
@@ -22,155 +21,96 @@ function pill(item: Item): { text: string; cls: string } | null {
   }
   const n = item.newComments.length;
   if (n) return { text: `${n} new comment${n > 1 ? 's' : ''}`, cls: 'pill pill--red' };
-  // The server no longer moves these cards to Needs Attention (they stay in QA
-  // Ready), so the pill is the only place the gap shows on the board. Both
-  // hand-off gaps share one pill: they are fixed in the same sitting, and two
-  // amber pills competing for the single pill slot would just hide one of them.
+  // Both hand-off gaps share one pill: they are fixed in the same sitting,
+  // and two amber pills competing for the single pill slot would just hide
+  // one of them.
   const handoff = ['missing_qa_instructions', 'missing_fix_version'].filter(r => item.attention.includes(r));
   if (handoff.length === 2) return { text: 'No Fix Version or QA', cls: 'pill pill--amber' };
   if (handoff[0] === 'missing_qa_instructions') return { text: 'No QA Instructions', cls: 'pill pill--amber' };
   if (handoff[0] === 'missing_fix_version') return { text: 'No Fix Version', cls: 'pill pill--amber' };
-
-  if (item.pr?.state === 'merged') return { text: 'Merged', cls: 'pill pill--muted' };
-  if (item.pr?.reviewState === 'changes_requested') return { text: 'Changes Requested', cls: 'pill pill--amber' };
-  if (item.bucket === 'self_review') return { text: 'Self Review Needed', cls: 'pill pill--purple' };
-  if (item.bucket === 'waiting_review') return { text: 'Awaiting Review', cls: 'pill pill--blue' };
-  if (item.bucket === 'mergeable') return { text: 'Approved', cls: 'pill pill--green' };
   return null;
 }
 
-// Stat card color classes are the ones .stat-card.<color> defines in styles.css
-// (green/red/purple/blue/amber/teal/muted); there's no direct bucket->color
-// mapping in the source dashboard, so buckets are assigned distinct colors here.
-const STAT_COLOR: Record<Bucket, string> = {
-  needs_attention: 'red',
-  in_progress: 'blue',
-  self_review: 'purple',
-  waiting_review: 'amber',
-  mergeable: 'green',
-  qa_ready: 'teal',
-  in_qa: 'teal',
+const CI_MARK: Partial<Record<PrRef['ciStatus'], string>> = { passing: 'CI ✓', failing: 'CI ✗', pending: 'CI …' };
+const REVIEW_LABEL: Partial<Record<PrRef['reviewState'], string>> = {
+  approved: 'Approved', changes_requested: 'Changes requested', review_required: 'Review required',
 };
 
-// Kept in sync with STAT_COLOR above so a bucket's section dot and its
-// stat-card share the same hue (.pr-section-dot.<color> in styles.css).
-const DOT_COLOR: Record<Bucket, string> = STAT_COLOR;
+// Compact PR badge (#171): draft/open/merged/closed, and while open its CI
+// result and review state, e.g. "Open · CI ✓ · Approved".
+export function prBadge(pr: PrRef): { text: string; cls: string } {
+  if (pr.state === 'merged') return { text: 'Merged', cls: 'pill pill--green' };
+  if (pr.state === 'closed') return { text: 'Closed', cls: 'pill pill--muted' };
+  const parts = [pr.isDraft ? 'Draft' : 'Open', CI_MARK[pr.ciStatus], REVIEW_LABEL[pr.reviewState]].filter(Boolean);
+  return { text: parts.join(' · '), cls: pr.isDraft ? 'pill pill--muted' : 'pill pill--blue' };
+}
 
-// needs_attention is excluded: the server rejects moves into that bucket.
-const DROPPABLE: Bucket[] = ['in_progress', 'self_review', 'waiting_review', 'mergeable', 'qa_ready', 'in_qa'];
+// Stat cards and section dots cycle through the colors styles.css defines
+// for both (.stat-card.<c>, .pr-section-dot.<c>): statuses are free text, so
+// there is no fixed status-to-color map.
+const GROUP_COLORS = ['blue', 'amber', 'teal', 'red', 'muted'];
+const groupColor = (i: number) => GROUP_COLORS[i % GROUP_COLORS.length]!;
+// Anchor id for a group's section, linked from its stat card. The index (its
+// place in data.groups) keeps it unique: "In Test" and "In-Test" slug alike,
+// and an all-emoji status slugs to nothing.
+export const groupId = (status: string, i: number) => {
+  const slug = status.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+  return slug ? `status-${i}-${slug}` : `status-${i}`;
+};
 
-// Owns the search text, drag-and-drop state, and derived filter counts that
-// the stats bar, filter bar, and section list all need to share. Lifted out
-// of a single Board component (and up into App, not into the Route's inline
-// component) so search/drag state survives re-renders instead of resetting
-// whenever a new anonymous route-component identity gets mounted.
-export function useBoardFilter(data: DashboardData | null, act: (b: object) => Promise<unknown>, actionInFlight = false) {
+// How many Done cards the board's collapsed Done group lists; the Done page
+// has the rest.
+const BOARD_DONE_CARDS = 20;
+
+// Owns the search text, status/repo filters and derived counts that the
+// stats bar, filter bar and section list all share. Lifted up into App (not
+// into the Route's inline component) so the state survives re-renders
+// instead of resetting whenever a new anonymous route-component identity
+// gets mounted.
+export function useBoardFilter(data: DashboardData | null) {
   const [q, setQ] = useState('');
-  const [statusFilter, setStatusFilter] = useState<Bucket | 'all'>('all');
+  const [statusFilter, setStatusFilter] = useState('all');
   const [repoFilter, setRepoFilter] = useState('all');
-  const [dragOverBucket, setDragOverBucket] = useState<Bucket | null>(null);
-  // dragenter/dragleave fire on every child element as the pointer crosses them;
-  // a per-bucket counter absorbs that churn so the highlight only clears once
-  // the drag has truly left the section (counter back to 0).
-  const dragCounters = useRef<Partial<Record<Bucket, number>>>({});
 
-  const onRowDragStart = (e: DragEvent, key: string) => {
-    e.dataTransfer?.setData('text/plain', key);
-    if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
-  };
-
-  const onSectionDragEnter = (b: Bucket) => {
-    dragCounters.current[b] = (dragCounters.current[b] ?? 0) + 1;
-    setDragOverBucket(b);
-  };
-
-  const onSectionDragLeave = (b: Bucket) => {
-    const next = (dragCounters.current[b] ?? 0) - 1;
-    dragCounters.current[b] = next;
-    if (next <= 0) {
-      dragCounters.current[b] = 0;
-      setDragOverBucket(cur => (cur === b ? null : cur));
-    }
-  };
-
-  const onSectionDragOver = (e: DragEvent) => {
-    e.preventDefault();
-    if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
-  };
-
-  const onSectionDrop = (e: DragEvent, b: Bucket) => {
-    e.preventDefault();
-    dragCounters.current[b] = 0;
-    setDragOverBucket(cur => (cur === b ? null : cur));
-    // An action is already in flight (ack/move) — ignore this drop rather
-    // than firing a second concurrent action against the same card.
-    if (actionInFlight) return;
-    const key = e.dataTransfer?.getData('text/plain');
-    if (!key || !data) return;
-    const current = BUCKET_ORDER.find(bucket => data.buckets[bucket].some(i => i.key === key));
-    if (current === b) return;
-    void act({ type: 'move', key, bucket: b });
-  };
-
-  // Distinct repos across all buckets, sorted; the dropdown itself is hidden
+  const groups = data?.groups ?? [];
+  // Distinct repos across all groups, sorted; the dropdown itself is hidden
   // by the caller when there are fewer than 2 (nothing to filter between).
-  const repos = data
-    ? Array.from(new Set(BUCKET_ORDER.flatMap(b => data.buckets[b].map(i => i.pr?.repo).filter((r): r is string => !!r)))).sort()
-    : [];
+  const repos = Array.from(new Set(groups.flatMap(g => g.items.map(i => i.pr?.repo).filter((r): r is string => !!r)))).sort();
 
   const match = (i: Item) => {
-    if (statusFilter !== 'all' && i.bucket !== statusFilter) return false;
-    // Cards without a linked PR have no repo to filter on, so they stay
-    // visible under every repo selection except "All Repos" would be wrong —
-    // per spec they're only shown under "All Repos".
+    // Cards without a linked PR have no repo to filter on, so they are only
+    // shown under "All Repos".
     if (repoFilter !== 'all' && i.pr?.repo !== repoFilter) return false;
     return !q || i.key.toLowerCase().includes(q.toLowerCase()) || i.summary.toLowerCase().includes(q.toLowerCase());
   };
-  const total = data ? BUCKET_ORDER.reduce((n, b) => n + data.buckets[b].length, 0) : 0;
-  const shown = data ? BUCKET_ORDER.reduce((n, b) => n + data.buckets[b].filter(match).length, 0) : 0;
+  // A filter on a status no longer on the board (its last card moved on)
+  // falls back to all rather than showing an empty board under a blank
+  // select. Matched like the server groups: ignoring case and padding.
+  const norm = (s: string) => s.trim().toLowerCase();
+  const active = statusFilter === 'all' ? undefined : groups.find(g => norm(g.status) === norm(statusFilter));
+  const visibleGroups = active ? [active] : groups;
+  const total = groups.reduce((n, g) => n + g.items.length, 0);
+  const shown = visibleGroups.reduce((n, g) => n + g.items.filter(match).length, 0);
 
   return {
-    q, setQ, statusFilter, setStatusFilter, repoFilter, setRepoFilter, repos, dragOverBucket, match, total, shown,
-    onRowDragStart, onSectionDragEnter, onSectionDragLeave, onSectionDragOver, onSectionDrop,
+    q, setQ, statusFilter: active?.status ?? 'all', setStatusFilter, repoFilter, setRepoFilter, repos, match, total, shown, visibleGroups,
+    statuses: groups.map(g => g.status),
   };
 }
 
 export type BoardFilter = ReturnType<typeof useBoardFilter>;
 
 export function BoardStats({ data }: { data: DashboardData }) {
-  // A stat card only links to a #hash section when that section actually
-  // renders (non-empty) — otherwise it'd be a dead link to a missing anchor,
-  // so it renders as a plain span instead.
+  // Every group has at least one card, so each stat card links to its
+  // section.
   return (
     <div class="stats-bar animate-in delay-1">
-      {BUCKET_ORDER.map(b => {
-        const count = data.buckets[b].length;
-        const Tag = count > 0 ? 'a' : 'span';
-        return (
-          <Tag key={b} class={`stat-card ${STAT_COLOR[b]}`} {...(count > 0 ? { href: `#${b}` } : {})}>
-            <span class="stat-value"><AnimatedValue value={count} /></span>
-            <span class="stat-label">{BUCKET_LABEL[b]}</span>
-          </Tag>
-        );
-      })}
-      {(() => {
-        const Tag = data.todo.length > 0 ? 'a' : 'span';
-        return (
-          <Tag class="stat-card muted" {...(data.todo.length > 0 ? { href: '#todo' } : {})}>
-            <span class="stat-value"><AnimatedValue value={data.todo.length} /></span>
-            <span class="stat-label">Backlog</span>
-          </Tag>
-        );
-      })()}
-      {(() => {
-        const Tag = data.blocked.length > 0 ? 'a' : 'span';
-        return (
-          <Tag class="stat-card red" {...(data.blocked.length > 0 ? { href: '#blocked' } : {})}>
-            <span class="stat-value"><AnimatedValue value={data.blocked.length} /></span>
-            <span class="stat-label">Blocked</span>
-          </Tag>
-        );
-      })()}
+      {data.groups.map((g, i) => (
+        <a key={g.status} class={`stat-card ${groupColor(i)}`} href={`#${groupId(g.status, i)}`}>
+          <span class="stat-value"><AnimatedValue value={g.items.length} /></span>
+          <span class="stat-label">{g.status}</span>
+        </a>
+      ))}
       <a class="stat-card purple" href="/done">
         <span class="stat-value"><AnimatedValue value={data.doneTotal} /></span>
         <span class="stat-label">Done</span>
@@ -190,11 +130,11 @@ export function BoardFilterBar({ board }: { board: BoardFilter }) {
         class="filter-select"
         aria-label="Filter by status"
         value={board.statusFilter}
-        onChange={e => board.setStatusFilter((e.target as HTMLSelectElement).value as Bucket | 'all')}
+        onChange={e => board.setStatusFilter((e.target as HTMLSelectElement).value)}
       >
-        <option value="all">All Buckets</option>
-        {BUCKET_ORDER.map(b => (
-          <option key={b} value={b}>{BUCKET_LABEL[b]}</option>
+        <option value="all">All Statuses</option>
+        {board.statuses.map(st => (
+          <option key={st} value={st}>{st}</option>
         ))}
       </select>
       {board.repos.length > 1 && (
@@ -224,48 +164,33 @@ export function BoardFilterBar({ board }: { board: BoardFilter }) {
 
 export function BoardList({ data, selectedKey, onSelect, board }:
   { data: DashboardData; selectedKey: string | null; onSelect: (k: string | null) => void; board: BoardFilter }) {
-  if (board.shown === 0) {
-    return (
-      <div class="pr-list">
-        <p class="pr-list-empty">No cards to display</p>
-      </div>
-    );
-  }
+  const done = data.doneCards.slice(0, BOARD_DONE_CARDS);
   return (
     <div class="pr-list">
-      {BUCKET_ORDER.map(b => {
-        const items = data.buckets[b].filter(board.match);
+      {board.shown === 0 && <p class="pr-list-empty">No cards to display</p>}
+      {board.visibleGroups.map(g => {
+        const items = g.items.filter(board.match);
         if (!items.length) return null;
-        const droppable = DROPPABLE.includes(b);
         return (
-          <section
-            key={b}
-            id={b}
-            class={`pr-section ${droppable && board.dragOverBucket === b ? 'drop-target-active' : ''}`}
-            onDragEnter={droppable ? () => board.onSectionDragEnter(b) : undefined}
-            onDragLeave={droppable ? () => board.onSectionDragLeave(b) : undefined}
-            onDragOver={droppable ? board.onSectionDragOver : undefined}
-            onDrop={droppable ? (e: DragEvent) => board.onSectionDrop(e, b) : undefined}
-          >
+          <section key={g.status} id={groupId(g.status, data.groups.indexOf(g))} class="pr-section">
             <div class="pr-section-header">
-              <span class={`pr-section-dot ${DOT_COLOR[b]}`} aria-hidden="true" />
-              <span class="pr-section-title">{BUCKET_LABEL[b]}</span>
+              <span class={`pr-section-dot ${groupColor(data.groups.indexOf(g))}`} aria-hidden="true" />
+              <span class="pr-section-title">{g.status}</span>
               <span class="pr-section-count">{items.length}</span>
             </div>
             {items.map(i => {
               const p = pill(i);
+              const badge = i.pr && prBadge(i.pr);
               return (
-                // The row is a plain container (drag source, and a mouse click
-                // target anywhere on it). Button semantics live on
-                // .pr-row-main, which wraps only the key + summary: a
-                // role="button" row holding the PR <a> nested an interactive
-                // control inside a button, which ARIA forbids (audit M15). The
-                // link stays its own tab stop beside the button.
+                // The row is a plain container (a mouse click target anywhere
+                // on it). Button semantics live on .pr-row-main, which wraps
+                // only the key + summary: a role="button" row holding the PR
+                // <a> nested an interactive control inside a button, which
+                // ARIA forbids (audit M15). The link stays its own tab stop
+                // beside the button.
                 <div
                   key={i.key}
                   class={`pr-row ${selectedKey === i.key ? 'pr-row--selected' : ''}`}
-                  draggable
-                  onDragStart={(e: DragEvent) => board.onRowDragStart(e, i.key)}
                   onClick={() => onSelect(i.key)}
                 >
                   <button
@@ -288,11 +213,13 @@ export function BoardList({ data, selectedKey, onSelect, board }:
                     <span class="pr-row-id">{i.key}</span>
                     <span class="pr-row-title">{i.summary}</span>
                   </button>
+                  {!!i.fixVersions?.length && <span class="pill pill--muted">{i.fixVersions.join(', ')}</span>}
                   {i.pr && (
                     <a class="pr-row-id" href={i.pr.url} target="_blank" rel="noopener noreferrer" onClick={e => e.stopPropagation()}>
                       {i.pr.repo.split('/')[1]}#{i.pr.number}
                     </a>
                   )}
+                  {badge && <span class={badge.cls}>{badge.text}</span>}
                   {p && <span class={p.cls}>{p.text}</span>}
                   <span class="pr-row-age">{ago(i.updatedAt)}</span>
                 </div>
@@ -301,6 +228,25 @@ export function BoardList({ data, selectedKey, onSelect, board }:
           </section>
         );
       })}
+      {/* Done cards, collapsed at the bottom (#171). The newest only; the
+          Done page lists them all. */}
+      {done.length > 0 && (
+        <details class="pr-section board-done">
+          <summary class="pr-section-header">
+            <span class="pr-section-dot muted" aria-hidden="true" />
+            <span class="pr-section-title">Done</span>
+            <span class="pr-section-count">{data.doneTotal}</span>
+          </summary>
+          {done.map(d => (
+            <div key={d.key} class="pr-row">
+              <span class="pr-row-id">{d.key}</span>
+              <a class="pr-row-title" href={d.jiraUrl} target="_blank" rel="noopener noreferrer">{d.summary}</a>
+              <span class="pr-row-age">{ago(d.doneAt)}</span>
+            </div>
+          ))}
+          {data.doneTotal > done.length && <a class="pr-row" href="/done">All {data.doneTotal} on the Done page</a>}
+        </details>
+      )}
     </div>
   );
 }

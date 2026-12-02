@@ -16,7 +16,7 @@ test('only cards that were not there last time fire', () => {
   expect(next).toEqual(['P-1', 'P-2']);
 });
 
-test('an unchanged bucket fires nothing, however many times it is re-broadcast', () => {
+test('an unchanged queue fires nothing, however many times it is re-broadcast', () => {
   expect(decideNotification(['P-1'], [card('P-1')], on).fire).toEqual([]);
   expect(decideNotification(['P-1', 'P-2'], [card('P-2'), card('P-1')], on).fire).toEqual([]);
 });
@@ -56,7 +56,7 @@ test('nothing fires without granted permission', () => {
   }
 });
 
-test('an emptied bucket is not an event', () => {
+test('an emptied queue is not an event', () => {
   const { fire, next } = decideNotification(['P-1', 'P-2'], [], on);
   expect(fire).toEqual([]);
   expect(next).toEqual([]);

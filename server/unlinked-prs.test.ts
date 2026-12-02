@@ -44,8 +44,8 @@ test('a card-less open PR feeds the queue with its own reasons, keyed by PR ref'
 test('acking a card-less PR entry dismisses just that reason and survives the next refresh', () => {
   const state = upgraded();
   build(state, [pr()]);
-  expect(applyAction({ state, config, type: 'ack', key: 'o/r#4', reason: 'new_pr_comments' })).toEqual({ ok: true, bucket: null });
-  expect(applyAction({ state, config, type: 'ack', key: 'o/r#4', reason: 'changes_requested' })).toEqual({ ok: true, bucket: null });
+  expect(applyAction({ state, config, type: 'ack', key: 'o/r#4', reason: 'new_pr_comments' })).toEqual({ ok: true, jiraStatus: null });
+  expect(applyAction({ state, config, type: 'ack', key: 'o/r#4', reason: 'changes_requested' })).toEqual({ ok: true, jiraStatus: null });
   expect(state.snapshot!.queue.map(e => e.reason)).toEqual(['ci_failing']);
 
   const again = build(state, [pr()]);
@@ -59,8 +59,8 @@ test('acking a card-less PR entry dismisses just that reason and survives the ne
 test('a reason the PR does not show, or an unknown PR, records nothing', () => {
   const state = upgraded();
   build(state, [pr({ ciStatus: 'passing', reviewState: 'none', comments: [] })]);
-  expect(applyAction({ state, config, type: 'ack', key: 'o/r#4', reason: 'ci_failing' })).toEqual({ ok: true, bucket: null });
-  expect(applyAction({ state, config, type: 'ack', key: 'o/r#99', reason: 'ci_failing' })).toEqual({ ok: true, bucket: null });
+  expect(applyAction({ state, config, type: 'ack', key: 'o/r#4', reason: 'ci_failing' })).toEqual({ ok: true, jiraStatus: null });
+  expect(applyAction({ state, config, type: 'ack', key: 'o/r#99', reason: 'ci_failing' })).toEqual({ ok: true, jiraStatus: null });
   expect(state.ownPrs!['o/r#4']!.ackedReasons ?? null).toBeNull();
   expect(state.ownPrs!['o/r#99']).toBeUndefined();
 });

@@ -1,6 +1,7 @@
 import { readFileSync, writeFileSync, renameSync, mkdirSync, chmodSync } from 'node:fs';
 import { dirname } from 'node:path';
-import type { State, CelebratedEntry, Snapshot } from './types.ts';
+import { statusGroups } from './classify.ts';
+import type { State, CelebratedEntry, Snapshot, Item } from './types.ts';
 
 export function emptyState(): State {
   // Null-prototype cards dict: defense in depth against prototype pollution
@@ -38,6 +39,12 @@ function withNullProtoCards(state: State): State {
       console.warn(`devhud: card ${k} has a malformed ackedReasons in the state file; resetting it`);
       cs.ackedReasons = null;
     }
+    // Manual pins went with the bucket board (#171); drop them so the next
+    // save stops writing them.
+    const legacy = cs as { override?: unknown; overrideAt?: unknown; lastStatus?: unknown };
+    delete legacy.override;
+    delete legacy.overrideAt;
+    delete legacy.lastStatus;
   }
   return state;
 }
@@ -62,14 +69,23 @@ function migratePrLog(state: LegacyState): State {
   return state;
 }
 
-// Pre-blocked and pre-filed snapshots omit those fields. The web client
-// reads data.blocked.length and data.filed.length unconditionally (same as
-// todo), so a missing key would crash the board on first load of an old
-// state.json.
+// Snapshots persisted before #171 carry `buckets` (plus `todo`/`blocked`
+// lists) instead of `groups`. Their bucket items regroup by Jira status
+// (default order; the next refresh applies config.jira.statusOrder); the
+// todo/blocked rows lack Item fields and return on the next refresh.
+// Pre-filed snapshots omit `filed`. The web client reads these
+// unconditionally, so a missing key would crash the board on first load of
+// an old state.json.
+type LegacySnapshot = Snapshot & { buckets?: unknown; todo?: unknown; blocked?: unknown };
 function migrateSnapshot(state: State): State {
-  if (state.snapshot && !Array.isArray(state.snapshot.blocked)) {
-    state.snapshot.blocked = [];
+  const snap = state.snapshot as LegacySnapshot | null;
+  if (snap && !Array.isArray(snap.groups)) {
+    const old = snap.buckets && typeof snap.buckets === 'object' ? Object.values(snap.buckets) : [];
+    const items = (old.filter(Array.isArray).flat() as Item[]).filter(i => i && typeof i.jiraStatus === 'string');
+    for (const i of items) { const legacy = i as { bucket?: unknown; pinned?: unknown; pinnedAt?: unknown }; delete legacy.bucket; delete legacy.pinned; delete legacy.pinnedAt; }
+    snap.groups = statusGroups(items);
   }
+  if (snap) { delete snap.buckets; delete snap.todo; delete snap.blocked; }
   if (state.snapshot && !Array.isArray(state.snapshot.filed)) {
     state.snapshot.filed = [];
   }
@@ -102,7 +118,7 @@ function migrateWritebackLedgers(state: State): State {
 
 // A missing file is the normal first-run case (no warn). An existing but
 // unparseable file is a corruption signal: warn and fall back to the
-// rotating .bak written by saveState, rather than silently losing overrides.
+// rotating .bak written by saveState, rather than silently losing acks and horizons.
 export function loadState(path: string): State {
   const hydrate = (json: string): State =>
     withNullProtoCards(migrateWritebackLedgers(migrateSnapshot(migratePrLog({ ...emptyState(), ...JSON.parse(json) }))));
@@ -116,7 +132,7 @@ export function loadState(path: string): State {
     // A missing state file is the normal first-run case, so no warning when
     // there's no .bak either. But it's ALSO what an interrupted save used to
     // leave behind, and treating that as first-run silently discarded every
-    // override, ack horizon and the whole prLog with a good backup sitting
+    // ack, seen horizon and the whole prLog with a good backup sitting
     // right next to it — so check for one before concluding there's nothing.
     const recovered = fromBak();
     if (!recovered) return emptyState();
@@ -178,13 +194,12 @@ export function saveState(path: string, state: State): void {
 export function emptySnapshot(): Snapshot {
   return {
     updatedAt: null, dataAsOf: null, errors: { jira: null, github: null },
-    buckets: { needs_attention: [], in_progress: [], self_review: [], waiting_review: [], mergeable: [], qa_ready: [], in_qa: [] },
-    queue: [], reviewRequests: [], todo: [], blocked: [], unlinkedPrs: [],
+    groups: [], queue: [], reviewRequests: [], unlinkedPrs: [],
     doneCards: [], doneTotal: 0, newlyDone: [], recentActivity: [],
     prLog: [], filed: [],
   };
 }
 
 export function cardState(state: State, key: string) {
-  return (state.cards[key] ??= { lastSeenPr: null, lastSeenJira: null, override: null, overrideAt: null });
+  return (state.cards[key] ??= { lastSeenPr: null, lastSeenJira: null });
 }

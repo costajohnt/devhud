@@ -33,15 +33,15 @@ test('devhud-mcp lists its tools and routes todo_list / ack_card (with reason) t
   const statePath = join(home, 'data', 'state.json');
   const state = emptyState();
   state.snapshot = { ...emptySnapshot(), updatedAt: '2026-07-01T00:00:00Z' };
-  state.snapshot.buckets.needs_attention.push({
-    key: 'P-1', summary: 'Fix it', jiraStatus: 'In Progress', jiraUrl: 'https://x/browse/P-1', bucket: 'needs_attention',
+  state.snapshot.groups.push({ status: 'In Progress', items: [{
+    key: 'P-1', summary: 'Fix it', jiraStatus: 'In Progress', jiraUrl: 'https://x/browse/P-1',
     attention: ['new_pr_comments', 'new_jira_comments'],
     newComments: [
       { source: 'github', author: 'sarah', body: 'ping', createdAt: '2026-07-01T00:00:00Z' },
       { source: 'jira', author: 'qa', body: 'repro?', createdAt: '2026-07-01T00:00:00Z' },
     ],
-    comments: [], pr: null, createdAt: null, updatedAt: null, daysSinceActivity: 0, pinned: false, pinnedAt: null,
-  });
+    comments: [], pr: null, createdAt: null, updatedAt: null, daysSinceActivity: 0,
+  }] });
   saveState(statePath, state);
 
   const { DEVHUD_HOME: _, ...env } = process.env as Record<string, string>;
@@ -55,6 +55,7 @@ test('devhud-mcp lists its tools and routes todo_list / ack_card (with reason) t
   try {
     const { tools } = await client.listTools();
     expect(tools.map(t => t.name)).toEqual(expect.arrayContaining(['todo_list', 'ack_card']));
+    for (const gone of ['move_card', 'unpin_card']) expect(tools.map(t => t.name)).not.toContain(gone);
     expect(Object.keys(tools.find(t => t.name === 'ack_card')!.inputSchema.properties ?? {}).sort()).toEqual(['key', 'reason']);
 
     const textOf = (r: Awaited<ReturnType<typeof client.callTool>>) => (r.content as { type: string; text: string }[])[0]!.text;
@@ -65,9 +66,9 @@ test('devhud-mcp lists its tools and routes todo_list / ack_card (with reason) t
 
     const ack = await client.callTool({ name: 'ack_card', arguments: { key: 'P-1', reason: 'new_pr_comments' } });
     expect(ack.isError).toBeFalsy();
-    expect(JSON.parse(textOf(ack))).toEqual({ ok: true, bucket: 'in_progress' });
+    expect(JSON.parse(textOf(ack))).toEqual({ ok: true, jiraStatus: 'In Progress' });
     const persisted = loadState(statePath).snapshot!;
-    expect(persisted.buckets.in_progress[0]!.attention).toEqual(['new_jira_comments']);
+    expect(persisted.groups[0]!.items[0]!.attention).toEqual(['new_jira_comments']);
     expect(persisted.queue.map(e => e.reason)).toEqual(['new_jira_comments']);
   } finally {
     await client.close();

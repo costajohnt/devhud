@@ -3,14 +3,11 @@ import { test, expect } from 'vitest';
 import { h, render } from 'preact';
 import { act } from 'preact/test-utils';
 import { FiledPage } from './filed.js';
-import type { DashboardData, Bucket, Item } from './types.js';
+import type { DashboardData } from './types.js';
 
-const emptyBuckets = (): Record<Bucket, Item[]> => ({
-  needs_attention: [], in_progress: [], self_review: [], waiting_review: [], mergeable: [], qa_ready: [], in_qa: [],
-});
 const data = (overrides: Partial<DashboardData> = {}): DashboardData => ({
-  updatedAt: null, errors: { jira: null, github: null }, queue: [], reviewRequests: [], buckets: emptyBuckets(),
-  todo: [], blocked: [], filed: [], unlinkedPrs: [], doneCards: [], doneTotal: 0, newlyDone: [], recentActivity: [], prLog: [],
+  updatedAt: null, errors: { jira: null, github: null }, queue: [], reviewRequests: [], groups: [],
+  filed: [], unlinkedPrs: [], doneCards: [], doneTotal: 0, newlyDone: [], recentActivity: [], prLog: [],
   ...overrides,
 });
 const filed = (key: string, createdAt: string | null) =>
