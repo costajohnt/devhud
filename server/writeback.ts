@@ -10,12 +10,13 @@
 // the MCP write tools) goes through performWrite() so the gate and the
 // post-write refresh can't drift between callers, mirroring applyAction's
 // role for ack/move.
+import { createHash } from 'node:crypto';
 import { refresh } from './refresh.ts';
-import { loadConfig, qualifyRepo } from './config.ts';
+import { DEFAULT_AUTO_TRANSITION, loadConfig, qualifyRepo } from './config.ts';
 import { resolveIdentity } from './github.ts';
-import { isPreTest, primaryStatus, sameStatus } from './classify.ts';
-import { basicAuth, jiraFetch, statusCategory } from './jira.ts';
-import type { Card, Config, JiraConfig, GithubConfig, State, WriteGateResult, WriteResult } from './types.ts';
+import { autoTransitionId, hasQaInstructions, isPreTest, primaryStatus, sameStatus } from './classify.ts';
+import { adfToText, basicAuth, jiraFetch, statusCategory, type AdfNode } from './jira.ts';
+import type { AutoTransitionConfig, AutoTransitionRecord, Card, Config, Item, JiraConfig, GithubConfig, Pr, State, WriteGateResult, WriteResult } from './types.ts';
 
 interface JiraTransition {
   id: string;
@@ -78,24 +79,53 @@ export async function transitionCard(cfg: JiraConfig, key: string, targetStatusN
 
 // Live status of one issue, read straight from Jira (not the last refresh).
 // autoTransitionMergedCards calls this immediately before each transition so
-// a card a human moved since the last tick is not moved again. statusCategory
-// is mapped exactly as jira.ts's mapIssue does: anything other than
-// 'new' | 'indeterminate' | 'done' becomes '' (name-only matching).
+// a card a human moved since the last tick is not moved again, and once
+// after it to read the new status back. statusCategory is mapped exactly as
+// jira.ts's mapIssue does: anything other than 'new' | 'indeterminate' |
+// 'done' becomes '' (name-only matching).
 export interface LiveStatus extends Pick<Card, 'status' | 'statusCategory'> {
   // Status transitions from the issue's changelog, oldest first. Optional:
   // callers (and test stubs) that only need the current status omit it.
   statusChanges?: { to: string; at: string }[];
+  // Readiness inputs (#175). description is the raw ADF document, so a QA
+  // block can be appended without rewriting what is there. Optional: test
+  // stubs that only need the status omit them (read as empty).
+  fixVersions?: string[];
+  labels?: string[];
+  description?: AdfNode | null;
 }
 
-export async function getIssueStatus(cfg: JiraConfig, key: string): Promise<LiveStatus> {
+export async function getIssueStatus(cfg: JiraConfig, key: string, withChanges = true): Promise<LiveStatus> {
   const url = new URL(`/rest/api/3/issue/${encodeURIComponent(key)}`, cfg.baseUrl);
-  url.searchParams.set('fields', 'status');
-  const data = await (await jiraFetch(url, basicAuth(cfg))).json() as { fields?: { status?: { name?: string; statusCategory?: { key?: string } } } };
+  url.searchParams.set('fields', 'status,fixVersions,labels,description');
+  const data = await (await jiraFetch(url, basicAuth(cfg))).json() as { fields?: {
+    status?: { name?: string; statusCategory?: { key?: string } };
+    fixVersions?: { name?: string }[]; labels?: string[]; description?: AdfNode | null;
+  } };
+  const f = data.fields;
   return {
-    status: data.fields?.status?.name ?? '',
-    statusCategory: statusCategory(data.fields?.status?.statusCategory?.key),
-    statusChanges: await getStatusChanges(cfg, key),
+    status: f?.status?.name ?? '',
+    statusCategory: statusCategory(f?.status?.statusCategory?.key),
+    fixVersions: (f?.fixVersions ?? []).map(v => v.name ?? '').filter(Boolean),
+    labels: f?.labels ?? [],
+    description: f?.description ?? null,
+    ...(withChanges ? { statusChanges: await getStatusChanges(cfg, key) } : {}),
   };
+}
+
+// PUT /issue/{key}: an issue edit, `fields` (set) or `update` (add/remove
+// operations). Jira answers 204 with no body.
+export async function updateIssue(cfg: JiraConfig, key: string, body: unknown): Promise<void> {
+  const url = new URL(`/rest/api/3/issue/${encodeURIComponent(key)}`, cfg.baseUrl);
+  await jiraFetch(url, basicAuth(cfg), body, 'PUT');
+}
+
+// The existing ADF description with text appended after a divider (rule).
+// Existing nodes are kept verbatim; a null description becomes the text alone.
+export function appendToAdf(doc: AdfNode | null | undefined, text: string) {
+  const added = buildAdfDoc(text).content;
+  const existing = doc?.content ?? [];
+  return { ...(doc ?? {}), type: 'doc', version: 1, content: existing.length ? [...existing, { type: 'rule' }, ...added] : added };
 }
 
 // The issue's status transitions, from the newest changelog page (the
@@ -322,7 +352,8 @@ export async function performWrite({
 }
 
 // attempted counts every candidate, including ones the live re-check skipped
-// (neither succeeded nor failed: nothing was POSTed for those).
+// (neither succeeded nor failed: nothing was POSTed for those). failed
+// includes readiness blocks and the multi-PR label.
 export interface AutoTransitionResult {
   attempted: number;
   succeeded: number;
@@ -333,7 +364,63 @@ export interface AutoTransitionResult {
 // auto-fired; oldest dropped first. 500 is years of merges for one developer.
 const AUTO_TRANSITIONED_MAX = 500;
 
-export const autoTransitionId = (key: string, pr: { repo: string; number: number }): string => `${key}@${pr.repo}#${pr.number}`;
+// What readiness needs from the merged PR.
+export type PrInfo = Pick<Pr, 'title' | 'url' | 'body' | 'baseBranch'>;
+
+// Fix Version for a base branch: an exact key wins; otherwise the "prefix*"
+// keys that match must agree on one version, or the mapping is ambiguous.
+export function fixVersionFor(map: Record<string, string>, branch: string | undefined): { name: string } | { error: string } {
+  if (!branch) return { error: 'no fix version: the PR base branch is unknown' };
+  if (Object.hasOwn(map, branch)) return { name: map[branch]! };
+  const names = [...new Set(Object.entries(map).filter(([k]) => k.endsWith('*') && branch.startsWith(k.slice(0, -1))).map(([, v]) => v))];
+  if (names.length === 1) return { name: names[0]! };
+  return { error: names.length
+    ? `no fix version: base branch ${branch} maps to more than one (${names.join(', ')})`
+    : `no fix version: base branch ${branch} is not in autoTransition.fixVersionByBaseBranch` };
+}
+
+// The QA block to append: the template filled in, else the PR body and
+// link. Headed "QA instructions" unless the content already says so, so the
+// missing_qa_instructions detector (hasQaInstructions) passes afterwards.
+// null when there is nothing to build it from.
+export function qaBlock(template: string | undefined, pr: PrInfo): string | null {
+  const body = pr.body.trim();
+  const fill: Record<string, string> = { prTitle: pr.title, prUrl: pr.url, prBody: body };
+  const content = template ? template.replace(/\{(prTitle|prUrl|prBody)\}/g, (_, k: string) => fill[k]!)
+    : body ? `${body}\n\nPR: ${pr.url}` : null;
+  if (!content?.trim()) return null;
+  return hasQaInstructions(content) ? content : `QA instructions\n\n${content}`;
+}
+
+// What a card still needs before it may move to In Test (#175): null fields
+// are already satisfied. Pure, so the same inputs give the same plan whether
+// read live (the attempt) or from state.lastCards (the retry check).
+export interface Readiness {
+  multiPr: boolean;
+  fixVersion: string | null;
+  qa: string | null;
+  error: string | null;
+}
+
+export function planReadiness(card: Pick<Card, 'labels' | 'fixVersions' | 'description'>, pr: PrInfo, cfg: AutoTransitionConfig): Readiness {
+  const multiPr = (card.labels ?? []).some(l => l.toLowerCase() === cfg.multiPrLabel.toLowerCase());
+  const errors: string[] = [];
+  let fixVersion: string | null = null;
+  if (!(card.fixVersions ?? []).length) {
+    const m = fixVersionFor(cfg.fixVersionByBaseBranch, pr.baseBranch);
+    if ('name' in m) fixVersion = m.name; else errors.push(m.error);
+  }
+  let qa: string | null = null;
+  if (!hasQaInstructions(card.description)) {
+    qa = qaBlock(cfg.qaTemplate, pr);
+    if (qa === null) errors.push('no QA instructions: no autoTransition.qaTemplate and the PR body is empty');
+  }
+  return { multiPr, fixVersion, qa, error: errors.join('; ') || null };
+}
+
+// A blocked attempt stores this; it is retried only once the card's (or the
+// PR's, or the config's) readiness inputs hash differently.
+export const readinessKey = (r: Readiness): string => createHash('sha256').update(JSON.stringify(r)).digest('hex').slice(0, 16);
 
 // After each tick's refresh, move cards flagged merged_not_in_test to the In
 // Test status. Called from the tick in index.ts before it broadcasts.
@@ -360,20 +447,35 @@ export const autoTransitionId = (key: string, pr: { repo: string; number: number
 //    and recorded in the ledger ({ ok: false, skipped: true, error }) so it
 //    is not re-checked every tick. If the GET itself fails nothing is POSTed
 //    and nothing is recorded, so the card is re-checked next tick.
-//  - At most once per (card, merged PR): every attempt — success or failure —
-//    is recorded in state.autoTransitioned and never retried, so a workflow
-//    with no In Test transition logs one error, not one every tick. The
-//    caller persists state.
+//  - Readiness (#175), decided from that same live read (planReadiness):
+//    a card labelled autoTransition.multiPrLabel is never moved (recorded
+//    multiPr, raises merged_multi_pr). A card with no Fix Version gets one
+//    from the PR base branch mapping, and a description with no QA block gets
+//    one appended. If either cannot be built (no mapping, ambiguous mapping,
+//    no content) nothing is written; if a write fails the later writes and
+//    the transition are not attempted (an earlier successful write stays).
+//    Each case records the error (raises auto_transition_blocked) with a
+//    retryKey: the attempt is retried only once the readiness inputs change
+//    (fix version or QA block added by hand, label removed, PR body or
+//    mapping changed), so an unchanged card is never re-written every tick.
+//  - Read-back: after the POST the status is read again, and only an In Test
+//    status counts as success ({ ok: true, from, to, pr, wrote? }, the event
+//    #174 shows, and the informational auto_transitioned item).
+//  - At most once per (card, merged PR) otherwise: every other attempt,
+//    success or failure, is recorded in state.autoTransitioned and never
+//    retried, so a workflow with no In Test transition logs one error, not
+//    one every tick. The caller persists state.
 //
 // Per-card errors are logged and swallowed so one unavailable Jira transition
-// does not abort the whole batch. transitionCardFn/getIssueStatusFn/now
-// are injectable for tests.
-export async function autoTransitionMergedCards({ state, configPath, loadConfigFn = loadConfig, transitionCardFn = transitionCard, getIssueStatusFn = getIssueStatus, now = () => new Date().toISOString() }: {
+// does not abort the whole batch. transitionCardFn/getIssueStatusFn/
+// updateIssueFn/now are injectable for tests.
+export async function autoTransitionMergedCards({ state, configPath, loadConfigFn = loadConfig, transitionCardFn = transitionCard, getIssueStatusFn = getIssueStatus, updateIssueFn = updateIssue, now = () => new Date().toISOString() }: {
   state: State;
   configPath?: string;
   loadConfigFn?: typeof loadConfig;
   transitionCardFn?: typeof transitionCard;
   getIssueStatusFn?: typeof getIssueStatus;
+  updateIssueFn?: typeof updateIssue;
   now?: () => string;
 }): Promise<AutoTransitionResult> {
   const none = { attempted: 0, succeeded: 0, failed: 0 };
@@ -397,9 +499,20 @@ export async function autoTransitionMergedCards({ state, configPath, loadConfigF
   if (snapshot.errors?.jira || snapshot.errors?.github) return none;
 
   const statuses = config.jira.statuses;
+  const rules = config.autoTransition ?? DEFAULT_AUTO_TRANSITION;
   const lastCards = new Map((state.lastCards ?? []).map(c => [c.key, c]));
   const lastPrs = new Map((state.lastPrs ?? []).map(p => [`${p.repo}#${p.number}`, p]));
   const ledger = (state.autoTransitioned ??= {});
+  const prInfo = (item: Item): PrInfo => {
+    const p = lastPrs.get(`${item.pr!.repo}#${item.pr!.number}`);
+    return { title: p?.title ?? '', url: item.pr!.url, body: p?.body ?? '', ...(p?.baseBranch ? { baseBranch: p.baseBranch } : {}) };
+  };
+  // A recorded attempt is final unless it was a readiness block whose inputs
+  // (as of this refresh) no longer hash to what it was decided on.
+  const retryable = (item: Item, rec: AutoTransitionRecord): boolean => {
+    const card = lastCards.get(item.key);
+    return !!rec.retryKey && !!card && readinessKey(planReadiness(card, prInfo(item), rules)) !== rec.retryKey;
+  };
 
   // Cards flagged merged_not_in_test are always routed to needs_attention
   // (it is a ROUTING_REASON in classify.ts). Items in attention have already
@@ -411,7 +524,8 @@ export async function autoTransitionMergedCards({ state, configPath, loadConfigF
     if (!item.key.startsWith(`${config.jira.projectKey}-`)) return false;
     if ((state.cards[item.key]?.ackedReasons ?? []).includes('merged_not_in_test')) return false;
     if (!item.pr || item.pr.state !== 'merged') return false;
-    if (ledger[autoTransitionId(item.key, item.pr)]) return false;
+    const rec = ledger[autoTransitionId(item.key, item.pr)];
+    if (rec && !retryable(item, rec)) return false;
     const card = lastCards.get(item.key);
     return isPreTest(card ?? { status: item.jiraStatus }, statuses);
   });
@@ -420,6 +534,7 @@ export async function autoTransitionMergedCards({ state, configPath, loadConfigF
   let failed = 0;
   for (const item of candidates) {
     const id = autoTransitionId(item.key, item.pr!);
+    const prName = `${item.pr!.repo}#${item.pr!.number}`;
     const seen = lastCards.get(item.key)?.status ?? item.jiraStatus;
     let live: LiveStatus;
     try {
@@ -439,7 +554,7 @@ export async function autoTransitionMergedCards({ state, configPath, loadConfigF
     // reachedTestAt stamp, so the old merge looks unhandled (audit M2). The
     // changelog says whether the card already went through QA after this
     // merge: if so, QA sent it back and moving it again would undo that.
-    const mergedAt = lastPrs.get(`${item.pr!.repo}#${item.pr!.number}`)?.mergedAt;
+    const mergedAt = lastPrs.get(prName)?.mergedAt;
     // Any post-merge move to a status that isn't pre-test by name counts:
     // the changelog carries no status category, so a Done-category status
     // with another name (Closed, Released), a jump straight to a post-test
@@ -453,17 +568,64 @@ export async function autoTransitionMergedCards({ state, configPath, loadConfigF
       ledger[id] = { at: now(), ok: false, skipped: true, error: reason.slice(0, 200) };
       continue;
     }
+
+    // Readiness, from the live read. `after` tracks what is still missing as
+    // writes land, so a block's retryKey matches the card it leaves behind.
+    const plan = planReadiness({ labels: live.labels, fixVersions: live.fixVersions, description: adfToText(live.description).trim() }, prInfo(item), rules);
+    const wrote: string[] = [];
+    const block = (error: string, after: Readiness, extra: Partial<AutoTransitionRecord> = {}) => {
+      console.log(`auto-transition: ${item.key} blocked — ${error}`);
+      ledger[id] = { at: now(), ok: false, error: error.slice(0, 200), retryKey: readinessKey(after), ...(wrote.length ? { wrote: [...wrote] } : {}), ...extra };
+      failed++;
+    };
+    if (plan.multiPr) { block(`labelled ${rules.multiPrLabel}: other PRs may still be open`, plan, { multiPr: true }); continue; }
+    if (plan.error) { block(plan.error, plan); continue; }
+    const after = { ...plan };
+    const writes: { label: string; field: 'fixVersion' | 'qa'; body: unknown }[] = [];
+    if (plan.fixVersion) writes.push({ label: `fix version ${plan.fixVersion}`, field: 'fixVersion', body: { update: { fixVersions: [{ add: { name: plan.fixVersion } }] } } });
+    if (plan.qa) writes.push({ label: 'QA instructions', field: 'qa', body: { fields: { description: appendToAdf(live.description, plan.qa) } } });
+    let writeError: string | null = null;
+    for (const w of writes) {
+      try {
+        await updateIssueFn(config.jira, item.key, w.body);
+        wrote.push(w.label);
+        after[w.field] = null;
+      } catch (e) {
+        writeError = `could not set ${w.label}: ${(e as Error).message}`;
+        break;
+      }
+    }
+    if (writeError) { block(writeError, after); continue; }
+
+    const event = { from: live.status, pr: prName, ...(wrote.length ? { wrote } : {}) };
     try {
       await transitionCardFn(config.jira, item.key, primaryStatus(statuses.inTest));
-      console.log(`auto-transition: ${item.key} -> ${primaryStatus(statuses.inTest)}`);
-      ledger[id] = { at: now(), ok: true };
-      succeeded++;
     } catch (e) {
       const message = (e as Error).message;
-      console.error(`auto-transition: ${item.key} failed — ${message} (not retried for ${item.pr!.repo}#${item.pr!.number})`);
-      ledger[id] = { at: now(), ok: false, error: message.slice(0, 200) };
+      console.error(`auto-transition: ${item.key} failed — ${message} (not retried for ${prName})`);
+      ledger[id] = { at: now(), ok: false, error: message.slice(0, 200), ...event };
       failed++;
+      continue;
     }
+    // Read back: a workflow post-function or a same-named transition can land
+    // the card somewhere else, and that is not a success.
+    let back: string;
+    try {
+      back = (await getIssueStatusFn(config.jira, item.key, false)).status;
+    } catch (e) {
+      back = '';
+      console.error(`auto-transition: ${item.key} read-back failed — ${(e as Error).message}`);
+    }
+    if (!sameStatus(back, statuses.inTest)) {
+      const error = back ? `transitioned, but Jira reads the status back as ${back}` : 'transitioned, but the status could not be read back';
+      console.error(`auto-transition: ${item.key} ${error} (not retried for ${prName})`);
+      ledger[id] = { at: now(), ok: false, error: error.slice(0, 200), ...event, ...(back ? { to: back } : {}) };
+      failed++;
+      continue;
+    }
+    console.log(`auto-transition: ${item.key} ${live.status} -> ${back}${wrote.length ? ` (set ${wrote.join(', ')})` : ''}`);
+    ledger[id] = { at: now(), ok: true, ...event, to: back };
+    succeeded++;
   }
   const ids = Object.keys(ledger);
   if (ids.length > AUTO_TRANSITIONED_MAX) {

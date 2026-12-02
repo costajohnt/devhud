@@ -10,6 +10,7 @@ interface GqlPr {
   title?: string | null;
   body?: string | null;
   headRefName?: string | null;
+  baseRefName?: string | null;
   state: string; // OPEN | CLOSED | MERGED
   isDraft?: boolean | null;
   createdAt: string;
@@ -141,6 +142,7 @@ export function mapPr(node: GqlPr, repo: string): Pr {
     title: node.title ?? '',
     body: node.body ?? '',
     branch: node.headRefName ?? '',
+    ...(node.baseRefName ? { baseBranch: node.baseRefName } : {}),
     state,
     createdAt: node.createdAt,
     updatedAt: node.updatedAt,
@@ -406,7 +408,7 @@ const PR_SEARCH = `query($q: String!) {
   search(query: $q, type: ISSUE, first: 50) {
     nodes {
       ... on PullRequest {
-        number url title body headRefName state isDraft createdAt updatedAt mergedAt closedAt
+        number url title body headRefName baseRefName state isDraft createdAt updatedAt mergedAt closedAt
         reviewRequests(first: 1) { totalCount }
         commits(last: 1) { nodes { commit { statusCheckRollup { state ...Checks } } } }
         baseRef { target { ... on Commit { statusCheckRollup { state ...Checks } } } }

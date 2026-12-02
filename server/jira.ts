@@ -76,6 +76,7 @@ interface RawJiraIssue {
     status?: { name?: string; statusCategory?: { key?: string } };
     assignee?: { accountId?: string };
     fixVersions?: { name?: string }[];
+    labels?: string[];
     description?: AdfNode;
     created?: string;
     updated?: string;
@@ -113,6 +114,7 @@ export function mapIssue(issue: RawJiraIssue, cfg: JiraConfig): Card {
     status: f.status?.name ?? '',
     statusCategory: statusCategory(f.status?.statusCategory?.key),
     fixVersions: (f.fixVersions ?? []).map(v => v.name ?? '').filter(Boolean),
+    labels: f.labels ?? [],
     description: adfToText(f.description).trim(),
     url: `${cfg.baseUrl}/browse/${issue.key}`,
     createdAt: iso(f.created),
@@ -139,7 +141,7 @@ async function fetchLatestComments(key: string, cfg: JiraConfig, auth: string): 
 
 export async function fetchJiraCards(cfg: JiraConfig, doneSince?: string): Promise<Card[]> {
   const auth = basicAuth(cfg);
-  const fields = 'summary,status,fixVersions,description,created,updated,comment,assignee';
+  const fields = 'summary,status,fixVersions,labels,description,created,updated,comment,assignee';
   const cards: Card[] = [];
   const seenKeys = new Set<string>();
 
@@ -168,12 +170,12 @@ export const basicAuth = (cfg: JiraConfig): string =>
 
 // Every Jira REST call (reads here, write-back in writeback.ts): JSON
 // Accept, 30s timeout, throws on a non-2xx with the first 200 chars of the
-// body. A `body` makes it a JSON POST.
-export async function jiraFetch(url: URL, auth: string, body?: unknown): Promise<Response> {
+// body. A `body` makes it a JSON POST (or PUT, for an issue edit).
+export async function jiraFetch(url: URL, auth: string, body?: unknown, method: 'POST' | 'PUT' = 'POST'): Promise<Response> {
   const res = await fetch(url, body === undefined
     ? { headers: { Authorization: auth, Accept: 'application/json' }, signal: AbortSignal.timeout(30_000) }
     : {
-      method: 'POST',
+      method,
       headers: { Authorization: auth, Accept: 'application/json', 'content-type': 'application/json' },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(30_000),

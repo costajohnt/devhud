@@ -1,4 +1,4 @@
-import type { Card, Pr, CardState, JiraStatuses, StatusNames, Bucket, NewComment, PrComment, JiraComment } from './types.ts';
+import type { AutoTransitionRecord, Card, Pr, CardState, JiraStatuses, StatusNames, Bucket, NewComment, PrComment, JiraComment } from './types.ts';
 import { STATE_REASONS, ROUTING_REASONS } from './reasons.ts';
 // Derived from the reason table (reasons.ts); re-exported for existing importers.
 export { STATE_REASONS, ROUTING_REASONS };
@@ -78,8 +78,13 @@ export interface ClassifyResult {
   newComments: NewComment[];
 }
 
-export function classifyCard({ card, pr, cs, statuses, username, usernames, ignoreAuthors = [], prDegraded = false, postedCommentIds = [], now = new Date().toISOString() }: {
+// State.autoTransitioned key: one ledger entry per (card, merged PR).
+export const autoTransitionId = (key: string, pr: { repo: string; number: number }): string => `${key}@${pr.repo}#${pr.number}`;
+
+export function classifyCard({ card, pr, cs, statuses, username, usernames, ignoreAuthors = [], prDegraded = false, postedCommentIds = [], autoTransition, now = new Date().toISOString() }: {
   card: Card; pr: Pr | null; cs: CardState; statuses: JiraStatuses; username: string;
+  // This card's State.autoTransitioned entry for its current PR, if any.
+  autoTransition?: AutoTransitionRecord;
   // All self usernames across identities (#108). When present, a PR comment
   // from any of these logins is treated as "self" and not flagged as new.
   // When absent, only the single `username` is treated as self (legacy path).
@@ -146,6 +151,16 @@ export function classifyCard({ card, pr, cs, statuses, username, usernames, igno
   const recentMerge = !pr?.mergedAt || Date.parse(now) - Date.parse(pr.mergedAt) < CARD_STATE_RETENTION_DAYS * 86_400_000;
   if (pr?.state === 'merged' && recentMerge && isPreTest(card, statuses) && !reachedTestSinceMerge(cs, pr)) {
     attention.push('merged_not_in_test');
+  }
+
+  // Auto-transition outcomes (writeback.ts autoTransitionMergedCards, #175).
+  // A successful move is an informational, ackable item while the card sits
+  // In Test. A block (readiness failure, failed or unconfirmed transition,
+  // multi-PR label) asks for a decision while the merge is still unhandled;
+  // a skip (a human moved the card first) needs nothing.
+  if (autoTransition?.ok && sameStatus(card.status, statuses.inTest)) attention.push('auto_transitioned');
+  if (autoTransition && !autoTransition.ok && !autoTransition.skipped && attention.includes('merged_not_in_test')) {
+    attention.push(autoTransition.multiPr ? 'merged_multi_pr' : 'auto_transition_blocked');
   }
 
   // An In Test card without QA instructions is invisible to QA: nudge the

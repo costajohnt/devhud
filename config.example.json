@@ -30,5 +30,13 @@
   "refreshIntervalSeconds": 120,
   "demo": false,
   "writeEnabled": false,
-  "autoTransitionMerged": false
+  "autoTransitionMerged": false,
+  "autoTransition": {
+    "multiPrLabel": "multi-pr",
+    "fixVersionByBaseBranch": {
+      "main": "REPLACE",
+      "release/*": "REPLACE"
+    },
+    "qaTemplate": "QA instructions\n\n{prBody}\n\nPR: {prUrl}"
+  }
 }

@@ -49,7 +49,7 @@ export async function opSnapshot(ctx: OpCtx): Promise<Snapshot | OpError> {
   // A state file from before the queue existed migrates to queue: []; rebuild
   // from the buckets so the CLI/MCP don't report an empty TODO list until the
   // next refresh. Cheap and pure, so always rebuilt on this path.
-  rebuildQueue(snap, ctx.config.jira.statuses, state.queueSeen);
+  rebuildQueue(snap, ctx.config.jira.statuses, state.queueSeen, state.autoTransitioned);
   return snap;
 }
 

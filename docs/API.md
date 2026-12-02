@@ -173,6 +173,8 @@ Keys in `config.json` that change what reaches Jira or GitHub, all re-read from 
   - Immediately before each transition it re-reads the issue's live status (`GET /rest/api/3/issue/{key}?fields=status`). It proceeds only if that status is still pre-test and is the same status the snapshot saw (case-insensitive). Otherwise it skips the card without transitioning and records the skip in `state.autoTransitioned` (`{ ok: false, skipped: true, error: "status changed: X -> Y" }`) so it is not re-checked every tick. If the status GET fails, nothing is transitioned or recorded, and the card is re-checked next tick.
   - It fires at most once per merged PR. Failures are remembered rather than retried every tick.
   - It never re-flags a card that QA sent back after the card had reached In Test.
+  - Readiness (`autoTransition` config): the same live GET also reads `fixVersions`, `labels` and `description`. A card with the `autoTransition.multiPrLabel` label is not moved (`merged_multi_pr`). A card with no Fix Version gets one from `autoTransition.fixVersionByBaseBranch` (`PUT /rest/api/3/issue/{key}` with `{"update":{"fixVersions":[{"add":{"name":...}}]}}`), and a description with no QA instructions block gets one appended (`PUT` with the existing ADF plus a `rule` and the block). If a value cannot be built nothing is written; if a write fails the rest is not attempted. Both record `{ ok: false, error, retryKey, wrote? }` (`auto_transition_blocked`), retried only once the card's readiness inputs hash to a different `retryKey`.
+  - After the transition it reads the status back (`fields` only, no changelog). Success is recorded as `{ ok: true, from, to, pr, wrote? }` (`auto_transitioned` while the card is In Test); any other read-back is `{ ok: false, error, from, to, pr }`, not retried.
 
   Per-card failures are logged and the batch continues. It never comments and never writes to GitHub.
 
@@ -213,7 +215,8 @@ The full snapshot returned by `/api/refresh` and (once populated) `/api/data`:
   fixVersions: string[],            // Jira Fix Version names; empty array = none set (flagged in the detail view)
   bucket: 'needs_attention' | 'in_progress' | 'self_review' | 'waiting_review' | 'mergeable' | 'qa_ready' | 'in_qa',
   attention: string[],              // visible reasons: 'ci_failing', 'merged_not_in_test' (routing),
-                                    // 'new_pr_comments', 'new_jira_comments', 'missing_qa_instructions', 'missing_fix_version' (badges)
+                                    // 'new_pr_comments', 'new_jira_comments', 'missing_qa_instructions', 'missing_fix_version',
+                                    // 'merged_multi_pr', 'auto_transition_blocked', 'auto_transitioned' (badges)
   newComments: Comment[],           // comments newer than the seen horizon, from others (not self)
   comments: Comment[],              // comment history, last 10 per source, merged newest first
   pr: PrRef | null,
@@ -258,7 +261,8 @@ Built by `server/queue.ts` from every board item's `attention` list: one entry p
   kind: 'card' | 'pr',   // 'pr': key is a PR ref "owner/repo#n" with no card (review requests)
   key: string, summary: string,
   reason: 'ci_failing' | 'changes_requested' | 'review_requested' | 'new_pr_comments' | 'new_jira_comments'
-        | 'merged_not_in_test' | 'ready_to_merge' | 'missing_qa_instructions' | 'missing_fix_version',
+        | 'merged_not_in_test' | 'ready_to_merge' | 'missing_qa_instructions' | 'missing_fix_version'
+        | 'merged_multi_pr' | 'auto_transition_blocked' | 'auto_transitioned',
   priority: 1 | 2 | 3,   // 1 broken or blocking someone, 2 waiting on a reply, 3 housekeeping
   title: string,         // e.g. "2 new PR comments from amy, bob"
   detail: string | null, // the failing checks, or the newest unread comment

@@ -104,6 +104,21 @@ export interface Config {
   // degraded refresh, only moves pre-test statuses (isPreTest), and fires at
   // most once per (card, merged PR) — see autoTransitionMergedCards.
   autoTransitionMerged?: boolean;
+  // Readiness rules autoTransitionMerged applies before moving a card (#175).
+  // loadConfig always fills it; optional so test fixtures can omit it.
+  autoTransition?: AutoTransitionConfig;
+}
+
+export interface AutoTransitionConfig {
+  // A card carrying this Jira label (case-insensitive) needs more than one
+  // PR, so one merge is not "done": no transition, merged_multi_pr instead.
+  multiPrLabel: string;
+  // PR base branch -> Fix Version name, set on a card that has none. Keys
+  // are exact branch names, or a prefix ending in "*" ("release/*").
+  fixVersionByBaseBranch: Record<string, string>;
+  // QA block appended to a description that has none. {prTitle}, {prUrl}
+  // and {prBody} are filled in. Absent: the PR body plus its link.
+  qaTemplate?: string;
 }
 
 // --- Jira cards ---
@@ -128,6 +143,8 @@ export interface Card {
   // Jira Fix Version names (a card can target more than one release). Empty
   // array means no Fix Version is set, which the detail view flags explicitly.
   fixVersions?: string[];
+  // Jira labels. Optional: fixtures and pre-existing lastCards lack it.
+  labels?: string[];
   description: string;
   url: string;
   createdAt: string | null;
@@ -158,6 +175,9 @@ export interface Pr {
   title: string;
   body: string;
   branch: string;
+  // Branch the PR merges into (GraphQL baseRefName). Optional: fixtures and
+  // pre-existing lastPrs lack it.
+  baseBranch?: string;
   state: PrState;
   createdAt: string;
   updatedAt: string;
@@ -414,11 +434,25 @@ export interface CardState {
 // card, success or failure (failures are not retried). `skipped` marks an
 // attempt abandoned before any POST because the live Jira status no longer
 // matched the snapshot (ok is false; error reads "status changed: X -> Y").
+// A readiness block or multi-PR label carries retryKey: it is retried once
+// the inputs it was decided on change, never on an unchanged card.
 export interface AutoTransitionRecord {
   at: string;
   ok: boolean;
   error?: string;
   skipped?: boolean;
+  // The event (#174): set once a transition was POSTed. from/to are the
+  // live status before and the read-back status after; pr is "repo#n".
+  from?: string;
+  to?: string;
+  pr?: string;
+  // Readiness writes made for this attempt, e.g. "fix version 1.2".
+  wrote?: string[];
+  // Hash of the readiness inputs a block was decided on (writeback.ts
+  // readinessKey).
+  retryKey?: string;
+  // Blocked by the multi-PR label rather than a readiness failure.
+  multiPr?: boolean;
 }
 
 export interface CelebratedEntry {
