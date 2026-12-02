@@ -19,41 +19,41 @@ test('fresh state when file missing', () => {
 
 test('round-trips and creates card entries', () => {
   const s = loadState(p);
-  cardState(s, 'PROJ-1').override = 'in_qa';
+  cardState(s, 'PROJ-1').lastSeenJira = 'in_qa';
   saveState(p, s);
   const s2 = loadState(p);
-  expect(s2.cards['PROJ-1'].override).toBe('in_qa');
+  expect(s2.cards['PROJ-1'].lastSeenJira).toBe('in_qa');
 });
 
 test('emptyState().cards has a null prototype, and JSON.stringify still serializes it normally', () => {
   const s = emptyState();
   expect(Object.getPrototypeOf(s.cards)).toBeNull();
-  cardState(s, 'PROJ-1').override = 'in_qa';
+  cardState(s, 'PROJ-1').lastSeenJira = 'in_qa';
   const json = JSON.stringify(s);
-  expect(JSON.parse(json).cards['PROJ-1'].override).toBe('in_qa');
+  expect(JSON.parse(json).cards['PROJ-1'].lastSeenJira).toBe('in_qa');
 });
 
 test('loadState re-establishes a null prototype on cards after JSON.parse (which always produces a normal-prototype object)', () => {
   const dir = mkdtempSync(join(tmpdir(), 'jd-'));
   const path = join(dir, 'state.json');
   const s1 = emptyState();
-  cardState(s1, 'PROJ-1').override = 'in_qa';
+  cardState(s1, 'PROJ-1').lastSeenJira = 'in_qa';
   saveState(path, s1);
   const s2 = loadState(path);
   expect(Object.getPrototypeOf(s2.cards)).toBeNull();
-  expect(s2.cards['PROJ-1']!.override).toBe('in_qa');
+  expect(s2.cards['PROJ-1']!.lastSeenJira).toBe('in_qa');
 });
 
 test('loadState warns and falls back to .bak on a corrupt main file', () => {
   const dir = mkdtempSync(join(tmpdir(), 'jd-'));
   const path = join(dir, 'state.json');
   const good = emptyState();
-  cardState(good, 'PROJ-9').override = 'in_qa';
+  cardState(good, 'PROJ-9').lastSeenJira = 'in_qa';
   writeFileSync(path + '.bak', JSON.stringify(good));
   writeFileSync(path, '{ not json');
   const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
   const s = loadState(path);
-  expect(s.cards['PROJ-9'].override).toBe('in_qa');
+  expect(s.cards['PROJ-9'].lastSeenJira).toBe('in_qa');
   expect(warnSpy).toHaveBeenCalled();
   warnSpy.mockRestore();
 });
@@ -62,14 +62,14 @@ test('saveState skips rotating a corrupt current file, protecting the existing .
   const dir = mkdtempSync(join(tmpdir(), 'jd-'));
   const path = join(dir, 'state.json');
   const good = emptyState();
-  cardState(good, 'GOOD').override = 'in_qa';
+  cardState(good, 'GOOD').lastSeenJira = 'in_qa';
   writeFileSync(path + '.bak', JSON.stringify(good));
   writeFileSync(path, '{ not json');
   const s = emptyState();
-  cardState(s, 'NEW').override = 'in_progress';
+  cardState(s, 'NEW').lastSeenJira = 'in_progress';
   saveState(path, s);
-  expect(JSON.parse(readFileSync(path + '.bak', 'utf8')).cards.GOOD.override).toBe('in_qa');
-  expect(JSON.parse(readFileSync(path, 'utf8')).cards.NEW.override).toBe('in_progress');
+  expect(JSON.parse(readFileSync(path + '.bak', 'utf8')).cards.GOOD.lastSeenJira).toBe('in_qa');
+  expect(JSON.parse(readFileSync(path, 'utf8')).cards.NEW.lastSeenJira).toBe('in_progress');
 });
 
 test('loadState migrates legacy celebrated/mergedTotal into prLog, and saving drops both keys', () => {
@@ -119,15 +119,49 @@ test('loadState backfill does not clobber an existing prLog entry for the same i
   expect(s.prLog['org/repo#42'].openedAt).toBe('2025-12-01T00:00:00Z');
 });
 
-test('loadState hydrates a missing snapshot.blocked so an old state.json does not crash the board', () => {
+// #171: a pre-groups state.json (snapshot.buckets plus todo/blocked, pinned
+// items, card pins) must load, regroup its board by status and keep the
+// queue's inputs.
+test('loadState migrates a bucket-era state file: groups rebuilt, pins dropped, nothing crashes', () => {
   const dir = mkdtempSync(join(tmpdir(), 'jd-'));
   const path = join(dir, 'state.json');
-  const raw = emptyState();
-  raw.snapshot = emptySnapshot();
-  delete (raw.snapshot as { blocked?: unknown }).blocked;
-  writeFileSync(path, JSON.stringify(raw));
+  const old = (key: string, jiraStatus: string, bucket: string) => ({
+    key, summary: key, jiraStatus, jiraUrl: '', bucket, attention: bucket === 'needs_attention' ? ['merged_not_in_test'] : [],
+    newComments: [], comments: [], pr: null, createdAt: null, updatedAt: null, daysSinceActivity: null, pinned: bucket === 'in_qa', pinnedAt: null,
+  });
+  const { groups: _groups, ...snap } = emptySnapshot();
+  writeFileSync(path, JSON.stringify({
+    cards: { 'P-1': { lastSeenPr: null, lastSeenJira: null, override: 'in_qa', overrideAt: '2026-07-01T00:00:00Z', lastStatus: 'In Test', ackedReasons: ['ci_failing'] } },
+    snapshot: {
+      ...snap,
+      buckets: {
+        needs_attention: [old('P-2', 'In Progress', 'needs_attention')], in_progress: [old('P-3', 'In Progress', 'in_progress')],
+        self_review: [], waiting_review: [old('P-4', 'Code Review', 'waiting_review')], mergeable: [], qa_ready: [], in_qa: [old('P-1', 'In Test', 'in_qa')],
+        junk: 'not a list',
+      },
+      todo: [{ key: 'P-5', summary: '', jiraUrl: '', createdAt: null }], blocked: [],
+    },
+  }));
   const s = loadState(path);
-  expect(s.snapshot!.blocked).toEqual([]);
+  expect(s.snapshot!.groups.map(g => [g.status, g.items.map(i => i.key)])).toEqual([
+    ['In Progress', ['P-2', 'P-3']], ['Code Review', ['P-4']], ['In Test', ['P-1']],
+  ]);
+  expect(s.snapshot).not.toHaveProperty('buckets');
+  expect(s.snapshot).not.toHaveProperty('todo');
+  expect(s.snapshot).not.toHaveProperty('blocked');
+  expect(s.cards['P-1']).toEqual({ lastSeenPr: null, lastSeenJira: null, ackedReasons: ['ci_failing'] });
+  // Saving writes none of the legacy keys back.
+  saveState(path, s);
+  const saved = readFileSync(path, 'utf8');
+  for (const k of ['"buckets"', '"bucket"', '"pinned"', '"override"', '"overrideAt"', '"lastStatus"', '"todo":', '"blocked":']) expect(saved).not.toContain(k);
+});
+
+test('loadState gives a snapshot with neither groups nor buckets an empty board', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'jd-'));
+  const path = join(dir, 'state.json');
+  const { groups: _groups, ...snap } = emptySnapshot();
+  writeFileSync(path, JSON.stringify({ cards: {}, snapshot: { ...snap, buckets: null } }));
+  expect(loadState(path).snapshot!.groups).toEqual([]);
 });
 
 test('loadState hydrates a missing snapshot.filed the same way', () => {
@@ -150,13 +184,13 @@ test('saveState rotates the previous file to .bak before writing', () => {
   const dir = mkdtempSync(join(tmpdir(), 'jd-'));
   const path = join(dir, 'state.json');
   const s1 = emptyState();
-  cardState(s1, 'A').override = 'in_progress';
+  cardState(s1, 'A').lastSeenJira = 'in_progress';
   saveState(path, s1);
   const s2 = emptyState();
-  cardState(s2, 'B').override = 'in_qa';
+  cardState(s2, 'B').lastSeenJira = 'in_qa';
   saveState(path, s2);
-  expect(JSON.parse(readFileSync(path + '.bak', 'utf8')).cards.A.override).toBe('in_progress');
-  expect(JSON.parse(readFileSync(path, 'utf8')).cards.B.override).toBe('in_qa');
+  expect(JSON.parse(readFileSync(path + '.bak', 'utf8')).cards.A.lastSeenJira).toBe('in_progress');
+  expect(JSON.parse(readFileSync(path, 'utf8')).cards.B.lastSeenJira).toBe('in_qa');
 });
 
 test('loadState coerces a malformed (non-array) ackedReasons to null', () => {
@@ -169,10 +203,10 @@ test('loadState coerces a malformed (non-array) ackedReasons to null', () => {
 test('loadState drops a null card entry without discarding the rest of the file', () => {
   const dir = mkdtempSync(join(tmpdir(), 'jd-'));
   const path = join(dir, 'state.json');
-  writeFileSync(path, JSON.stringify({ lastRefreshAt: '2026-07-08T00:00:00Z', cards: { 'P-1': null, 'P-2': { lastSeenPr: null, lastSeenJira: null, override: 'in_qa', overrideAt: null } } }));
+  writeFileSync(path, JSON.stringify({ lastRefreshAt: '2026-07-08T00:00:00Z', cards: { 'P-1': null, 'P-2': { lastSeenPr: null, lastSeenJira: 'in_qa' } } }));
   const s = loadState(path);
   expect(s.cards['P-1']).toBeUndefined();
-  expect(s.cards['P-2']!.override).toBe('in_qa');
+  expect(s.cards['P-2']!.lastSeenJira).toBe('in_qa');
   expect(s.lastRefreshAt).toBe('2026-07-08T00:00:00Z');
 });
 
@@ -185,26 +219,26 @@ test('saveState leaves both a live state.json and a prior-generation .bak', () =
   const dir = mkdtempSync(join(tmpdir(), 'jd-durable-'));
   const path = join(dir, 'state.json');
   const s = emptyState();
-  cardState(s, 'PROJ-1').override = 'in_qa';
+  cardState(s, 'PROJ-1').lastSeenJira = 'in_qa';
   saveState(path, s);
   expect(existsSync(path)).toBe(true);
 
-  cardState(s, 'PROJ-2').override = 'mergeable';
+  cardState(s, 'PROJ-2').lastSeenJira = 'mergeable';
   saveState(path, s);
 
   expect(existsSync(path)).toBe(true);
   expect(existsSync(path + '.bak')).toBe(true);
-  const bak = JSON.parse(readFileSync(path + '.bak', 'utf8')) as { cards: Record<string, { override?: string }> };
-  expect(bak.cards['PROJ-1']?.override).toBe('in_qa'); // .bak holds the prior generation
+  const bak = JSON.parse(readFileSync(path + '.bak', 'utf8')) as { cards: Record<string, { lastSeenJira?: string | null }> };
+  expect(bak.cards['PROJ-1']?.lastSeenJira).toBe('in_qa'); // .bak holds the prior generation
   expect(bak.cards['PROJ-2']).toBeUndefined();
-  expect(loadState(path).cards['PROJ-2']?.override).toBe('mergeable');
+  expect(loadState(path).cards['PROJ-2']?.lastSeenJira).toBe('mergeable');
 });
 
 test('loadState recovers from .bak when state.json is missing entirely', () => {
   const dir = mkdtempSync(join(tmpdir(), 'jd-recover-'));
   const path = join(dir, 'state.json');
   const s = emptyState();
-  cardState(s, 'PROJ-9').override = 'qa_ready';
+  cardState(s, 'PROJ-9').lastSeenJira = 'qa_ready';
   saveState(path, s);
   saveState(path, s); // second save populates .bak
 
@@ -212,7 +246,7 @@ test('loadState recovers from .bak when state.json is missing entirely', () => {
   rmSync(path);
   const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
   try {
-    expect(loadState(path).cards['PROJ-9']?.override).toBe('qa_ready');
+    expect(loadState(path).cards['PROJ-9']?.lastSeenJira).toBe('qa_ready');
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('recovered from'));
   } finally {
     warn.mockRestore();

@@ -13,7 +13,7 @@ import { rebuildQueue } from './queue.ts';
 import { applyAction } from './actions.ts';
 import { performWrite } from './writeback.ts';
 import { probeDevhud, serverAppearsRunning, splitBrainError, saveStateGuarded, readApiToken, tokenHeaders } from './transport.ts';
-import type { Config, Snapshot, Bucket, WriteResult } from './types.ts';
+import type { Config, Snapshot, WriteResult } from './types.ts';
 
 export interface OpCtx {
   config: Config;
@@ -47,7 +47,7 @@ export async function opSnapshot(ctx: OpCtx): Promise<Snapshot | OpError> {
   const state = loadState(ctx.statePath);
   const snap = state.snapshot ?? emptySnapshot();
   // A state file from before the queue existed migrates to queue: []; rebuild
-  // from the buckets so the CLI/MCP don't report an empty TODO list until the
+  // from the groups so the CLI/MCP don't report an empty TODO list until the
   // next refresh. Cheap and pure, so always rebuilt on this path.
   rebuildQueue(snap, ctx.config.jira.statuses, state.queueSeen, state.autoTransitioned);
   return snap;
@@ -82,17 +82,15 @@ export async function opRefresh(ctx: OpCtx): Promise<Snapshot | OpError> {
   return payload;
 }
 
-export interface OpActionResult { ok: true; bucket: Bucket | null; wasPinned?: boolean; }
+// jiraStatus is absent (not null) when a pre-#171 server answered: it
+// reports the card's bucket instead, and the ack still happened.
+export interface OpActionResult { ok: true; jiraStatus?: string | null; }
 
-export async function opAction(ctx: OpCtx, { type, key, bucket, reason }: {
-  type: string; key: string; bucket?: string; reason?: string;
+export async function opAction(ctx: OpCtx, { type, key, reason }: {
+  type: string; key: string; reason?: string;
 }): Promise<OpActionResult | OpError> {
   if (await probed(ctx)) {
-    // Forward the type rather than collapsing everything-but-move to 'ack':
-    // that shortcut silently turned an unpin into an acknowledgement over
-    // the HTTP transport while direct mode did the right thing. Only 'move'
-    // carries a bucket.
-    const body = type === 'move' ? { type: 'move', key, bucket } : reason !== undefined ? { type, key, reason } : { type, key };
+    const body = reason !== undefined ? { type, key, reason } : { type, key };
     let res: Response;
     try {
       res = await fetch(`${base(ctx.config)}/api/action`, {
@@ -101,15 +99,16 @@ export async function opAction(ctx: OpCtx, { type, key, bucket, reason }: {
     } catch (e) {
       return { error: (e as Error).message };
     }
-    // /api/action's own response already carries the resulting bucket — no
+    // /api/action's own response already carries the card's status — no
     // need for a second round-trip to /api/data just to look it up.
-    const j = await res.json().catch(() => ({})) as { bucket?: Bucket | null; wasPinned?: boolean; error?: string };
-    return res.ok ? { ok: true, bucket: j.bucket ?? null, wasPinned: j.wasPinned } : { error: j.error ?? `HTTP ${res.status}` };
+    const j = await res.json().catch(() => ({})) as { jiraStatus?: string | null; error?: string };
+    if (!res.ok) return { error: j.error ?? `HTTP ${res.status}` };
+    return 'jiraStatus' in j ? { ok: true, jiraStatus: j.jiraStatus ?? null } : { ok: true };
   }
   const blockingPid = serverAppearsRunning(ctx.statePath);
   if (blockingPid) return { error: splitBrainError(blockingPid) };
   const state = loadState(ctx.statePath);
-  const r = applyAction({ state, config: ctx.config, type, key, bucket, reason });
+  const r = applyAction({ state, config: ctx.config, type, key, reason });
   if ('error' in r) return { error: r.error };
   // Re-checked immediately before the write, not just the early guard above.
   try {
@@ -117,7 +116,7 @@ export async function opAction(ctx: OpCtx, { type, key, bucket, reason }: {
   } catch (e) {
     return { error: (e as Error).message };
   }
-  return { ok: true, bucket: r.bucket, wasPinned: r.wasPinned };
+  return { ok: true, jiraStatus: r.jiraStatus };
 }
 
 // Write-back (transition/comment/pr_comment): the write call itself is a

@@ -2,13 +2,13 @@
 //
 // Shell-level tests for App: the three top-level render branches (skeleton,
 // server-unreachable, board), the tab-title and celebration side effects, and
-// the detail panel's action wiring — including Unpin, which reaches
-// /api/action through the real useData().act().
+// the detail panel's action wiring — Acknowledge reaches /api/action
+// through the real useData().act().
 import { test, expect, vi, beforeEach, afterEach } from 'vitest';
 import { h, render } from 'preact';
 import { act } from 'preact/test-utils';
 import { App } from './app.js';
-import type { DashboardData, Item, Bucket, QueueEntry } from './types.js';
+import type { DashboardData, Item, QueueEntry } from './types.js';
 
 class StubEventSource {
   static instances: StubEventSource[] = [];
@@ -22,22 +22,20 @@ class StubEventSource {
   emit(d: unknown) { this.onmessage?.({ data: JSON.stringify(d) }); }
 }
 
-const emptyBuckets = (): Record<Bucket, Item[]> => ({
-  needs_attention: [], in_progress: [], self_review: [], waiting_review: [], mergeable: [], qa_ready: [], in_qa: [],
-});
-
 const item = (overrides: Partial<Item> = {}): Item => ({
   key: 'P-1', summary: 'Fix the thing', jiraStatus: 'In Progress', jiraUrl: 'https://j/browse/P-1',
-  bucket: 'in_progress', attention: [], newComments: [], comments: [], pr: null,
-  createdAt: null, updatedAt: null, daysSinceActivity: null, pinned: false, pinnedAt: null,
+  attention: [], newComments: [], comments: [], pr: null,
+  createdAt: null, updatedAt: null, daysSinceActivity: null,
   ...overrides,
 });
 
 const snap = (overrides: Partial<DashboardData> = {}): DashboardData => ({
   updatedAt: '2026-08-01T00:00:00Z', errors: { jira: null, github: null }, queue: [], reviewRequests: [],
-  buckets: emptyBuckets(), todo: [], blocked: [], filed: [], unlinkedPrs: [], doneCards: [], doneTotal: 0,
+  groups: [], filed: [], unlinkedPrs: [], doneCards: [], doneTotal: 0,
   newlyDone: [], recentActivity: [], prLog: [], ...overrides,
 });
+// One In Progress group holding these cards.
+const inProgress = (...items: Item[]) => [{ status: 'In Progress', items }];
 
 let host: HTMLElement;
 const es = () => StubEventSource.instances[0]!;
@@ -123,7 +121,7 @@ test('a connection error with no data yet shows the unreachable state, not a stu
 });
 
 test('the connect event renders the board and the in-flight/done counters', () => {
-  act(() => { es().emit(snap({ buckets: { ...emptyBuckets(), in_progress: [item()] }, doneTotal: 4 })); });
+  act(() => { es().emit(snap({ groups: inProgress(item()), doneTotal: 4 })); });
 
   expect(host.querySelector('.dashboard')).not.toBeNull();
   expect(host.textContent).toContain('Fix the thing');
@@ -178,7 +176,7 @@ test('the connect replay does not celebrate a persisted newlyDone', () => {
 });
 
 test('partial-source failures surface as banners without hiding the board', () => {
-  act(() => { es().emit(snap({ errors: { jira: 'Jira 500', github: null }, buckets: { ...emptyBuckets(), in_progress: [item()] } })); });
+  act(() => { es().emit(snap({ errors: { jira: 'Jira 500', github: null }, groups: inProgress(item()) })); });
 
   expect(host.textContent).toContain('Jira fetch failed: Jira 500');
   expect(host.querySelector('.dashboard')).not.toBeNull();
@@ -192,7 +190,7 @@ function selectFirstRow() {
 }
 
 test('selecting a row opens the detail panel', () => {
-  act(() => { es().emit(snap({ buckets: { ...emptyBuckets(), in_progress: [item()] } })); });
+  act(() => { es().emit(snap({ groups: inProgress(item()) })); });
   expect(host.querySelector('.pr-detail-fields')).toBeNull();
 
   selectFirstRow();
@@ -205,7 +203,7 @@ const rowButton = (key = 'P-1') =>
   [...host.querySelectorAll<HTMLButtonElement>('.pr-row-main')].find(b => b.dataset.rowKey === key)!;
 
 test('Enter on a row button opens the panel and moves focus into it', () => {
-  act(() => { es().emit(snap({ buckets: { ...emptyBuckets(), in_progress: [item()] } })); });
+  act(() => { es().emit(snap({ groups: inProgress(item()) })); });
   const btn = rowButton();
   btn.focus();
   act(() => { btn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
@@ -219,7 +217,7 @@ test('Enter on a row button opens the panel and moves focus into it', () => {
 });
 
 test('Escape closes the panel and returns focus to the row button that opened it', () => {
-  act(() => { es().emit(snap({ buckets: { ...emptyBuckets(), in_progress: [item()] } })); });
+  act(() => { es().emit(snap({ groups: inProgress(item()) })); });
   act(() => { rowButton().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
   const panel = host.querySelector<HTMLElement>('.pr-detail')!;
 
@@ -229,19 +227,19 @@ test('Escape closes the panel and returns focus to the row button that opened it
 });
 
 test('a live snapshot re-rendering the open panel does not steal focus', () => {
-  act(() => { es().emit(snap({ buckets: { ...emptyBuckets(), in_progress: [item()] } })); });
+  act(() => { es().emit(snap({ groups: inProgress(item()) })); });
   act(() => { rowButton().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
   // User tabs back out to the board while the panel stays open.
   rowButton().focus();
   act(() => {
-    es().emit(snap({ updatedAt: '2026-08-01T00:05:00Z', buckets: { ...emptyBuckets(), in_progress: [item({ summary: 'Fix the thing, v2' })] } }));
+    es().emit(snap({ updatedAt: '2026-08-01T00:05:00Z', groups: inProgress(item({ summary: 'Fix the thing, v2' })) }));
   });
   expect(host.querySelector('.pr-detail')).not.toBeNull();
   expect(document.activeElement).toBe(rowButton());
 });
 
 test('the toast and action live regions are mounted before any message arrives', () => {
-  act(() => { es().emit(snap({ buckets: { ...emptyBuckets(), in_progress: [item()] } })); });
+  act(() => { es().emit(snap({ groups: inProgress(item()) })); });
   const toastRegion = host.querySelector('.toast-region')!;
   expect(toastRegion.getAttribute('role')).toBe('status');
   expect(toastRegion.getAttribute('aria-live')).toBe('polite');
@@ -258,20 +256,26 @@ async function settle() {
   for (let i = 0; i < 5; i++) await act(async () => {});
 }
 
-test('successful move and ack actions are announced in the live region', async () => {
-  vi.stubGlobal('fetch', vi.fn(() => Promise.resolve({ ok: true, json: () => Promise.resolve(snap({ buckets: { ...emptyBuckets(), in_progress: [item()] } })) })));
-  act(() => { es().emit(snap({ buckets: { ...emptyBuckets(), in_progress: [item()] } })); });
+// #171 review: To Do and Blocked cards have nothing to ack, and a stray
+// click would still advance the seen horizons.
+test('Acknowledge is offered only when the card has something to acknowledge', () => {
+  act(() => { es().emit(snap({ groups: inProgress(item()) })); });
+  selectFirstRow();
+  expect(host.querySelector('.action-bar')).toBeNull();
+
+  act(() => { es().emit(snap({ updatedAt: '2026-08-01T00:05:00Z', groups: inProgress(item({ newComments: [{ source: 'jira', author: 'qa', body: 'b', createdAt: null }] })) })); });
+  expect([...host.querySelectorAll('.action-bar button')].map(b => b.textContent)).toEqual(['Acknowledge']);
+});
+
+test('a successful ack is announced in the live region', async () => {
+  vi.stubGlobal('fetch', vi.fn(() => Promise.resolve({ ok: true, json: () => Promise.resolve(snap({ groups: inProgress(item({ attention: ['ci_failing'] })) })) })));
+  act(() => { es().emit(snap({ groups: inProgress(item({ attention: ['ci_failing'] })) })); });
   selectFirstRow();
   const announcer = host.querySelector('.action-announcer')!;
 
-  const move = host.querySelector<HTMLSelectElement>('.action-bar select')!;
-  expect(move.getAttribute('aria-label')).toBe('Move card to bucket');
-  await act(async () => {
-    move.value = 'mergeable';
-    move.dispatchEvent(new Event('change', { bubbles: true }));
-  });
-  await settle();
-  expect(announcer.textContent).toContain('Moved P-1 to');
+  // Pins went with the bucket board (#171): no move control, no Unpin.
+  expect(host.querySelector('.action-bar select')).toBeNull();
+  expect([...host.querySelectorAll('.action-bar button')].map(b => b.textContent)).toEqual(['Acknowledge']);
 
   const ackBtn = [...host.querySelectorAll('button')].find(b => b.textContent === 'Acknowledge')!;
   await act(async () => { ackBtn.dispatchEvent(new Event('click', { bubbles: true })); });
@@ -281,7 +285,7 @@ test('successful move and ack actions are announced in the live region', async (
 
 test('a failed action is not announced as a success', async () => {
   vi.stubGlobal('fetch', vi.fn(() => Promise.resolve({ ok: false, status: 500, json: () => Promise.resolve({ error: 'boom' }) })));
-  act(() => { es().emit(snap({ buckets: { ...emptyBuckets(), in_progress: [item()] } })); });
+  act(() => { es().emit(snap({ groups: inProgress(item({ attention: ['ci_failing'] })) })); });
   selectFirstRow();
   const ackBtn = [...host.querySelectorAll('button')].find(b => b.textContent === 'Acknowledge')!;
   await act(async () => { ackBtn.dispatchEvent(new Event('click', { bubbles: true })); });
@@ -289,58 +293,13 @@ test('a failed action is not announced as a success', async () => {
   expect(host.querySelector('.action-announcer')!.textContent).toBe('');
 });
 
-test('Unpin is offered only for a pinned card, and posts type: unpin', async () => {
-  // Typed params so mock.calls carries the (url, init) tuple rather than [].
-  const fetchMock = vi.fn((_url: string, _init?: RequestInit) => Promise.resolve({ ok: true, json: () => Promise.resolve(snap()) }));
-  vi.stubGlobal('fetch', fetchMock);
-
-  act(() => { es().emit(snap({ buckets: { ...emptyBuckets(), in_progress: [item()] } })); });
-  selectFirstRow();
-  const unpinnedButtons = [...host.querySelectorAll('button')].map(b => b.textContent);
-  expect(unpinnedButtons).not.toContain('Unpin');
-
-  // Same card, now pinned — the affordance appears without any local state.
-  act(() => {
-    es().emit(snap({
-      updatedAt: '2026-08-01T00:05:00Z',
-      buckets: { ...emptyBuckets(), in_qa: [item({ bucket: 'in_qa', pinned: true, pinnedAt: '2026-07-30T00:00:00Z' })] },
-    }));
-  });
-  const unpin = [...host.querySelectorAll('button')].find(b => b.textContent === 'Unpin');
-  expect(unpin).toBeDefined();
-
-  await act(async () => { unpin!.dispatchEvent(new Event('click', { bubbles: true })); });
-
-  const actionCall = fetchMock.mock.calls.find(([url]) => String(url) === '/api/action');
-  expect(actionCall).toBeDefined();
-  const init = actionCall![1] as { method: string; headers: Record<string, string>; body: string };
-  expect(init.method).toBe('POST');
-  expect(init.headers['content-type']).toBe('application/json');
-  expect(JSON.parse(init.body)).toEqual({ type: 'unpin', key: 'P-1' });
-});
-
-test('a pinned card shows when it was pinned', () => {
-  act(() => {
-    es().emit(snap({
-      buckets: { ...emptyBuckets(), in_qa: [item({ bucket: 'in_qa', pinned: true, pinnedAt: new Date(Date.now() - 2 * 86400000).toISOString() })] },
-    }));
-  });
-  selectFirstRow();
-
-  const labels = [...host.querySelectorAll('.pr-detail-field-label')].map(l => l.textContent);
-  expect(labels).toContain('Pinned');
-  const pinnedRow = [...host.querySelectorAll('.pr-detail-field')].find(f => f.textContent?.startsWith('Pinned'))!;
-  expect(pinnedRow.textContent).toContain('In QA');
-  expect(pinnedRow.textContent).toContain('2d ago');
-});
-
 test('a failed action surfaces a dismissable error banner', async () => {
   const fetchSpy = vi.fn(() => Promise.resolve({
-    ok: false, status: 400, json: () => Promise.resolve({ error: 'bucket must be one of …' }),
+    ok: false, status: 400, json: () => Promise.resolve({ error: 'reason must be one of …' }),
   }));
   vi.stubGlobal('fetch', fetchSpy);
 
-  act(() => { es().emit(snap({ buckets: { ...emptyBuckets(), in_progress: [item()] } })); });
+  act(() => { es().emit(snap({ groups: inProgress(item({ attention: ['ci_failing'] })) })); });
   selectFirstRow();
   const ackBtn = [...host.querySelectorAll('button')].find(b => b.textContent === 'Acknowledge')!;
   await act(async () => { ackBtn.dispatchEvent(new Event('click', { bubbles: true })); });
@@ -349,7 +308,7 @@ test('a failed action surfaces a dismissable error banner', async () => {
   await act(async () => {});
 
   expect(fetchSpy).toHaveBeenCalled();
-  expect(host.textContent).toContain('Action failed: bucket must be one of');
+  expect(host.textContent).toContain('Action failed: reason must be one of');
   act(() => { host.querySelector('.error-banner-dismiss')!.dispatchEvent(new Event('click', { bubbles: true })); });
   expect(host.textContent).not.toContain('Action failed');
 });
@@ -488,55 +447,27 @@ test('a granted permission revoked in site settings leaves the bell off', () => 
   expect(bell.getAttribute('aria-pressed')).toBe('false');
 });
 
-// #70: the Todo column used to render inside Extras, below the charts, so the
-// actionable work sat under the summary panels. Order is the assertion — a
-// test on presence alone would have passed before the move.
-test('the Todo column renders above Monthly Activity and Top Repos (#70)', () => {
+// #171: To Do and Blocked cards are status groups on the board now, not
+// separate lists below it.
+test('To Do and Blocked cards render as status groups inside the board', () => {
   act(() => {
     es().emit(snap({
-      buckets: { ...emptyBuckets(), in_progress: [item()] },
-      todo: [{ key: 'P-9', summary: 'Not started yet', jiraUrl: 'https://j/browse/P-9', createdAt: '2026-07-01T00:00:00Z' }],
-      prLog: [{ id: 'o/r#1', repo: 'o/r', openedAt: '2026-07-01T00:00:00Z', mergedAt: null, closedAt: null }],
+      groups: [
+        { status: 'In Progress', items: [item()] },
+        { status: 'Blocked', items: [item({ key: 'P-8', summary: 'Waiting on vendor', jiraStatus: 'Blocked' })] },
+        { status: 'To Do', items: [item({ key: 'P-9', summary: 'Not started yet', jiraStatus: 'To Do' })] },
+      ],
     }));
   });
-
-  const todo = host.querySelector('#todo')!;
-  const charts = host.querySelector('.chart-panel')!;
-  expect(todo).not.toBeNull();
-  expect(charts.textContent).toContain('Monthly Activity');
-  expect(charts.textContent).toContain('Top Repos');
-  // DOCUMENT_POSITION_FOLLOWING: the charts come after the Todo section.
-  expect(todo.compareDocumentPosition(charts) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-  // And the board columns still come first of all.
   const board = host.querySelector('.dashboard-content')!;
-  expect(board.compareDocumentPosition(todo) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-});
-
-test('an empty Todo list renders no Todo section at all', () => {
-  act(() => { es().emit(snap({ buckets: { ...emptyBuckets(), in_progress: [item()] }, todo: [] })); });
+  expect([...board.querySelectorAll('.pr-section-title')].map(t => t.textContent)).toEqual(['In Progress', 'Blocked', 'To Do']);
+  expect(board.textContent).toContain('Waiting on vendor');
   expect(host.querySelector('#todo')).toBeNull();
-});
-
-test('the Blocked column renders under the board and hides when empty', () => {
-  act(() => {
-    es().emit(snap({
-      buckets: { ...emptyBuckets(), in_progress: [item()] },
-      blocked: [{ key: 'P-8', summary: 'Waiting on vendor', jiraUrl: 'https://j/browse/P-8', createdAt: '2026-07-01T00:00:00Z' }],
-    }));
-  });
-  const blocked = host.querySelector('#blocked')!;
-  expect(blocked).not.toBeNull();
-  expect(blocked.textContent).toContain('P-8');
-  expect(blocked.textContent).toContain('Waiting on vendor');
-  const board = host.querySelector('.dashboard-content')!;
-  expect(board.compareDocumentPosition(blocked) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-
-  act(() => { es().emit(snap({ buckets: { ...emptyBuckets(), in_progress: [item()] }, blocked: [] })); });
   expect(host.querySelector('#blocked')).toBeNull();
 });
 
 test('the TODO queue renders above the board, empty state included', () => {
-  act(() => { es().emit(snap({ buckets: { ...emptyBuckets(), in_progress: [item()] } })); });
+  act(() => { es().emit(snap({ groups: inProgress(item()) })); });
   const queue = host.querySelector('#queue')!;
   expect(queue.textContent).toContain('Nothing needs you right now.');
   // Above the board stats: the queue is the first thing on the page.
@@ -564,14 +495,12 @@ test('Done on a TODO entry acks just that reason', async () => {
 // Review finding: Done on a queue entry ran the full-ack "advance to the next
 // needs-attention card" logic and opened a card the user never selected.
 test('Done on a TODO entry does not open or move the detail selection', async () => {
-  // Both cards stay in needs_attention after the ack, as they would when a
-  // routing reason (red CI) is still on P-1.
   const board = snap({
-    buckets: { ...emptyBuckets(), needs_attention: [item({ bucket: 'needs_attention' }), item({ key: 'P-2', bucket: 'needs_attention' })] },
+    groups: inProgress(item(), item({ key: 'P-2' })),
     queue: [entry('P-1', 'new_pr_comments')],
   });
   const fetchMock = vi.fn((url: string, _init?: RequestInit) => Promise.resolve({
-    ok: true, json: () => Promise.resolve(url === '/api/data' ? board : { ok: true, bucket: 'needs_attention' }),
+    ok: true, json: () => Promise.resolve(url === '/api/data' ? board : { ok: true, jiraStatus: 'In Progress' }),
   }));
   vi.stubGlobal('fetch', fetchMock);
   act(() => { es().emit(board); });
@@ -597,6 +526,6 @@ test('a review-request entry links to the PR instead of selecting a card', () =>
 test('a queue entry with no kind (older snapshot) still selects its card', () => {
   const legacy = { ...entry('P-1') } as Partial<QueueEntry>;
   delete legacy.kind;
-  act(() => { es().emit(snap({ buckets: { ...emptyBuckets(), in_progress: [item()] }, queue: [legacy as QueueEntry] })); });
+  act(() => { es().emit(snap({ groups: inProgress(item()), queue: [legacy as QueueEntry] })); });
   expect(host.querySelector('#queue .queue-main')!.tagName).toBe('BUTTON');
 });

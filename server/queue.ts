@@ -1,10 +1,10 @@
 // The TODO queue: every pending thing on the board that needs the developer,
 // one entry per (card, attention reason), ranked. Derived purely from the
-// snapshot's bucket items, so it is rebuilt after every refresh and every
+// snapshot's board items, so it is rebuilt after every refresh and every
 // action and can never drift from the badges the board shows.
 import { autoTransitionId, primaryStatus, sameStatus } from './classify.ts';
-import { REASONS, QUEUE_REASONS, ROUTING_REASONS, isReason } from './reasons.ts';
-import type { AutoTransitionRecord, Bucket, Item, JiraStatuses, QueueEntry, ReviewRequest, Snapshot, UnlinkedPr } from './types.ts';
+import { REASONS, QUEUE_REASONS, isReason } from './reasons.ts';
+import type { AutoTransitionRecord, Item, JiraStatuses, QueueEntry, ReviewRequest, Snapshot, StatusGroup, UnlinkedPr } from './types.ts';
 
 // Every reason the queue knows how to render (reasons.ts). Also the
 // allowlist for a per-reason ack (actions.ts), so an ack can't name something
@@ -38,7 +38,7 @@ function entry(item: Item, reason: string, statuses: JiraStatuses, ledger?: Ledg
       if (!cs.length) return null;
       const oldest = cs[cs.length - 1]!;
       // A Jira comment on a card in QA is the tester waiting on the
-      // developer, the same case classify routes to needs_attention.
+      // developer, so it outranks other comments.
       const qaWaiting = source === 'jira' && sameStatus(item.jiraStatus, statuses.inTest);
       return {
         ...base,
@@ -82,7 +82,7 @@ const firstSeen = (e: QueueEntry, seen: Record<string, string> | undefined): Que
 
 // Highest priority first; within a priority, whoever has waited longest
 // first (entries with no timestamp last).
-export function buildQueue(buckets: Record<Bucket, Item[]>, statuses: JiraStatuses, reviewRequests: ReviewRequest[] = [], unlinkedPrs: UnlinkedPr[] = [], seen?: Record<string, string>, ledger?: Ledger): QueueEntry[] {
+export function buildQueue(groups: StatusGroup[], statuses: JiraStatuses, reviewRequests: ReviewRequest[] = [], unlinkedPrs: UnlinkedPr[] = [], seen?: Record<string, string>, ledger?: Ledger): QueueEntry[] {
   const out: QueueEntry[] = [];
   // The user's PRs with no card: the same PR reasons a card's PR produces,
   // rendered through the same entry() as an item keyed by the PR ref.
@@ -90,9 +90,9 @@ export function buildQueue(buckets: Record<Bucket, Item[]>, statuses: JiraStatus
     if (!u.pr) continue;
     const key = `${u.repo}#${u.number}`;
     const asItem: Item = {
-      key, summary: u.title, jiraStatus: '', jiraUrl: u.url, bucket: 'in_progress', attention: u.attention ?? [],
+      key, summary: u.title, jiraStatus: '', jiraUrl: u.url, attention: u.attention ?? [],
       newComments: u.newComments ?? [], comments: [], pr: u.pr, createdAt: null, updatedAt: u.updatedAt ?? null,
-      daysSinceActivity: null, pinned: false, pinnedAt: null,
+      daysSinceActivity: null,
     };
     for (const reason of asItem.attention) {
       const e = entry(asItem, reason, statuses);
@@ -108,7 +108,7 @@ export function buildQueue(buckets: Record<Bucket, Item[]>, statuses: JiraStatus
       detail: null, url: rr.url, at: rr.requestedAt ?? rr.updatedAt,
     });
   }
-  for (const items of Object.values(buckets)) {
+  for (const { items } of groups) {
     for (const item of items) {
       for (const reason of item.attention) {
         const e = entry(item, reason, statuses, ledger);
@@ -126,12 +126,5 @@ export function buildQueue(buckets: Record<Bucket, Item[]>, statuses: JiraStatus
 }
 
 export const rebuildQueue = (snap: Snapshot, statuses: JiraStatuses, seen: Record<string, string> | undefined, ledger?: Ledger): void => {
-  snap.queue = buildQueue(snap.buckets, statuses, snap.reviewRequests, snap.unlinkedPrs, seen, ledger);
+  snap.queue = buildQueue(snap.groups, statuses, snap.reviewRequests, snap.unlinkedPrs, seen, ledger);
 };
-
-// Whether an item's remaining attention still earns needs_attention, using
-// the same two rules as classifyCard: a routing reason, or a Jira comment on
-// an In Test card.
-export const routesToAttention = (item: Item, statuses: JiraStatuses | undefined): boolean =>
-  item.attention.some(r => ROUTING_REASONS.includes(r))
-  || (item.attention.includes('new_jira_comments') && sameStatus(item.jiraStatus, statuses?.inTest));

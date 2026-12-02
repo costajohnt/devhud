@@ -34,8 +34,7 @@ If the server has never run a refresh (fresh `data/state.json`, no snapshot yet)
 {
   "updatedAt": null,
   "errors": { "jira": null, "github": null },
-  "buckets": { "needs_attention": [], "in_progress": [], "self_review": [], "waiting_review": [], "mergeable": [], "qa_ready": [], "in_qa": [] },
-  "todo": [], "blocked": [], "unlinkedPrs": [],
+  "groups": [], "unlinkedPrs": [],
   "doneCards": [], "doneTotal": 0, "newlyDone": [], "recentActivity": [],
   "prLog": [], "filed": []
 }
@@ -61,75 +60,40 @@ No request body. Response is the full payload described in Payload Shape.
 
 ## POST /api/action
 
-Applies a manual action to one card. Body is JSON:
+Acknowledges one card, or one TODO entry on it. Body is JSON:
 
 ```json
 { "type": "ack", "key": "PROJ-123" }
 ```
 
-or
-
-```json
-{ "type": "move", "key": "PROJ-123", "bucket": "in_qa" }
-```
-
-or
-
-```json
-{ "type": "unpin", "key": "PROJ-123" }
-```
+`ack` is the only action type. The `move` and `unpin` actions (manual pins to a bucket) went away with the buckets in #171 and now get the unknown-type `400`.
 
 ### `type: "ack"`
 
 Acknowledges a card's attention flags:
 
-- Clears `item.attention` and `item.newComments` on the in-memory snapshot.
+- Clears `item.attention` and `item.newComments` on the in-memory snapshot. The card stays in its status group: grouping is the Jira status alone.
 - Resets the "seen" horizon (`cardState.lastSeenPr` and `lastSeenJira`) to the *data horizon*, not wall-clock time: the last snapshot's `dataAsOf`, the time its data was read (taken before the first fetch, and held at an earlier read when a source fell back to cached data). Not `updatedAt`, which is stamped after every fetch finishes: a comment that landed during the refresh would sit before it, be missing from the snapshot, and be silently treated as seen. Snapshots persisted before `dataAsOf` existed fall back to `updatedAt`.
-- If the card was in `needs_attention`, moves it out: to its existing override bucket if one is set (`cardState.override`), otherwise to wherever the classifier would put it — the same order `classifyCard` uses, including the draft-PR rule that outranks everything else. (Both this and `unpin` call one shared `classifierDest` helper, so an acked card can't land somewhere the next refresh immediately undoes.)
-- Does **not** clear a prior override. Acking only dismisses the attention flags; it doesn't undo a previous manual move — that's what `unpin` is for.
 
-With an optional `reason` (one of the queue reasons below), the ack dismisses just that one TODO entry: `{ "type": "ack", "key": "PROJ-123", "reason": "new_pr_comments" }`. `new_pr_comments` advances only `lastSeenPr`, `new_jira_comments` only `lastSeenJira`, and any other reason is added to `cardState.ackedReasons` (muted while it stays continuously true). The card's other attention reasons and its other source's comments are untouched. If the card was in `needs_attention` and nothing left on it routes there, it moves out the same way a full ack moves it. `reason` on any other action type, or an unknown reason, is a `400`.
+With an optional `reason` (one of the queue reasons below), the ack dismisses just that one TODO entry: `{ "type": "ack", "key": "PROJ-123", "reason": "new_pr_comments" }`. `new_pr_comments` advances only `lastSeenPr`, `new_jira_comments` only `lastSeenJira`, and any other reason is added to `cardState.ackedReasons` (muted while it stays continuously true). The card's other attention reasons and its other source's comments are untouched. An unknown reason is a `400`.
 
 `reason: "review_requested"` takes a PR ref instead of a Jira key (`{ "type": "ack", "key": "acme/api#12", "reason": "review_requested" }`, `400` if it is not `owner/repo#n`). It records `state.prs[key].dismissedAt` = the PR's `updatedAt`, and the request stays off the queue until the PR's `updatedAt` moves past that (a push, comment or re-request). Dismissals are pruned to the PRs still requesting review on each clean fetch.
 
 Every action rebuilds `queue` from the edited snapshot before it is saved and broadcast.
 
-### `type: "move"`
-
-Pins a card to a specific bucket:
-
-- `bucket` must be one of `in_progress`, `self_review`, `waiting_review`, `mergeable`, `qa_ready`, `in_qa`. Moving to `needs_attention` is rejected (see 400 cases below). That bucket is server-computed only, not a manual destination.
-- Sets `cardState.override` to the target bucket and stamps `overrideAt`.
-- Also resets the seen horizon (same as `ack`), so comments the classifier already accounted for don't immediately bounce the card back into `needs_attention` on the very next refresh.
-- Splices the card out of its current bucket in the live snapshot and into the target bucket.
-
-The override persists across refreshes: on every refresh, `classifyCard` checks `cs.override` and honors it unless something that outranks a pin applies. Two things do. One is an open draft PR on a card that is not in a review status, which routes to `self_review`. The other is a visible **routing** attention reason, which routes to `needs_attention`. The routing reasons are `ROUTING_REASONS` in `classify.ts`: `ci_failing` and `merged_not_in_test`. A new comment does **not** override a pin: `new_pr_comments`/`new_jira_comments` are badge reasons, so they show as a pill on the pinned card and leave it in its bucket. See the classification rules in [ARCHITECTURE.md](ARCHITECTURE.md#classification-rules).
-
-### `type: "unpin"`
-
-Releases a manual pin and hands the card back to classifier control:
-
-- Clears `cardState.override` and `overrideAt`.
-- Re-derives the card's bucket from its current state via the same `classifierDest` helper `ack` uses, and splices it there in the live snapshot. A card whose attention triggers are still live unpins back into `needs_attention` rather than being pulled out of triage — `classifyCard` checks attention before override, so a pinned card can legitimately sit there.
-- Does **not** touch the seen horizons. Unpinning says "stop forcing this bucket", not "I've read the new comments"; conflating the two would silently mark unread activity as seen.
-- Responds with `wasPinned`, distinguishing a released pin from a card that had none: `{ "ok": true, "bucket": "in_progress", "wasPinned": false }`. Unpinning an unpinned card is a successful no-op, not an error.
-- A card not on the current board still gets its stored override cleared, and responds `bucket: null`.
-
-Before this existed, `override` was effectively write-only: drag-to-pin and `move` set it, and the only exits were the card reaching In Test/Done (`classifyCard`'s auto-clear) or hand-editing `data/state.json`.
-
 ### Required fields
 
-`key` is required for every action type (a Jira issue key). `type` must be `"ack"`, `"move"`, or `"unpin"`.
+`key` is required (a Jira issue key, or a PR ref for the PR-only acks above). `type` must be `"ack"`.
 
 ### 400 cases
 
 - Body is not valid JSON: `{ "error": "invalid JSON body" }`.
-- `type: "move"` with `bucket` not in the six movable buckets (including `needs_attention`): `{ "error": "bucket must be one of in_progress, self_review, waiting_review, mergeable, qa_ready, in_qa" }`.
-- `type` is anything other than `"ack"`, `"move"`, or `"unpin"`: `{ "error": "unknown action type" }`.
+- `type` is anything other than `"ack"`: `{ "error": "unknown action type" }`.
+- `reason` is not a queue reason: `{ "error": "reason must be one of ..." }`.
 
-An action against an unknown `key` (a card not present in any bucket, or never seen before) does not 400. `cardState` is created lazily and the horizon fields are still written to `data/state.json`, but there's no matching snapshot item to move, so the action is a no-op on the visible board. This is intentional: it makes acking a card that just left the board (e.g. Jira marked it Done and it moved to `doneCards` between page load and the click) harmless instead of an error.
+An action against an unknown `key` (a card not on the board, or never seen before) does not 400. `cardState` is created lazily and the horizon fields are still written to `data/state.json`, but there's no matching snapshot item to clear, so the action is a no-op on the visible board. This is intentional: it makes acking a card that just left the board (e.g. Jira marked it Done and it moved to `doneCards` between page load and the click) harmless instead of an error.
 
-On success, every action type responds `{ "ok": true, "bucket": string | null }` — `bucket` is the card's resulting bucket, or `null` if it isn't on the current board (see the unknown-`key` case above) — and persists `data/state.json` before returning. `unpin` adds a `wasPinned` boolean.
+On success the action responds `{ "ok": true, "jiraStatus": string | null }`, where `jiraStatus` is the card's current Jira status, or `null` if it isn't on the current board (see the unknown-`key` case above), and persists `data/state.json` before returning.
 
 ## POST /api/write
 
@@ -187,13 +151,9 @@ The full snapshot returned by `/api/refresh` and (once populated) `/api/data`:
   updatedAt: string | null,        // ISO timestamp of this snapshot (null only in the first-boot placeholder)
   dataAsOf?: string | null,        // when its data was read; the ack horizon (see type: "ack")
   errors: { jira: string | null, github: string | null },
-  buckets: {
-    needs_attention: Item[], in_progress: Item[], self_review: Item[], waiting_review: Item[], mergeable: Item[], qa_ready: Item[], in_qa: Item[]
-  },
+  groups: { status: string, items: Item[] }[],  // one per Jira status, in jira.statusOrder order (see below)
   queue: QueueEntry[],              // the ranked TODO queue, see below
   reviewRequests: ReviewRequest[],  // open PRs in your repos requesting your review (incl. dismissed ones)
-  todo: TodoItem[],                 // Jira To Do cards with no PR (the "Backlog" section)
-  blocked: TodoItem[],              // Jira Blocked cards, split out like todo
   unlinkedPrs: UnlinkedPr[],
   doneCards: DoneCard[],           // lifetime ledger of cards Jira has marked Done, newest first — drives the /done page
   doneTotal: number,               // doneCards.length (the lifetime ledger's size) — the "Done" counter
@@ -204,6 +164,8 @@ The full snapshot returned by `/api/refresh` and (once populated) `/api/data`:
 }
 ```
 
+`groups` holds every in-flight card (To Do and Blocked included; Done and Canceled are not), one group per distinct Jira status. Statuses that differ only in case or surrounding whitespace share a group, labelled with the matching `jira.statusOrder` entry, or else the first card's trimmed spelling. Cards with an empty status go in a last group labelled `(no status)`. Groups are ordered by `jira.statusOrder` (default New, To Do, Assigned, In Progress, Code Review, In Review, In Test, Blocked, Need Info), with unlisted statuses after them alphabetically. This replaced the `buckets`/`todo`/`blocked` fields in #171; a `state.json` written before that has its groups rebuilt from the old bucket items on load.
+
 ### Item (board card)
 
 ```
@@ -213,18 +175,14 @@ The full snapshot returned by `/api/refresh` and (once populated) `/api/data`:
   jiraStatus: string,               // raw Jira status name
   jiraUrl: string,
   fixVersions: string[],            // Jira Fix Version names; empty array = none set (flagged in the detail view)
-  bucket: 'needs_attention' | 'in_progress' | 'self_review' | 'waiting_review' | 'mergeable' | 'qa_ready' | 'in_qa',
-  attention: string[],              // visible reasons: 'ci_failing', 'merged_not_in_test' (routing),
-                                    // 'new_pr_comments', 'new_jira_comments', 'missing_qa_instructions', 'missing_fix_version',
-                                    // 'merged_multi_pr', 'auto_transition_blocked', 'auto_transitioned' (badges)
+  attention: string[],              // visible queue reasons, e.g. 'ci_failing', 'merged_not_in_test', 'new_pr_comments',
+                                    // 'auto_transition_blocked'; shown as a pill
   newComments: Comment[],           // comments newer than the seen horizon, from others (not self)
   comments: Comment[],              // comment history, last 10 per source, merged newest first
   pr: PrRef | null,
   createdAt: string | null,         // Jira card created (null if Jira's timestamp was unparseable)
   updatedAt: string | null,         // Jira card updated (same)
-  daysSinceActivity: number | null, // days since max(card.updatedAt, pr.updatedAt)
-  pinned: boolean,                  // a manual pin (cardState.override) is holding the card in this bucket
-  pinnedAt: string | null           // when that pin was set (cardState.overrideAt)
+  daysSinceActivity: number | null  // days since max(card.updatedAt, pr.updatedAt)
 }
 ```
 
@@ -249,7 +207,7 @@ The full snapshot returned by `/api/refresh` and (once populated) `/api/data`:
 
 `ciNewFailures` is present only while `ciStatus` is `'failing'`: the failed checks that are not also failing on the PR's base branch. `[]` means every failure is pre-existing on the base, so the card gets no `ci_failing` reason; absent means the comparison was not possible and the card is flagged as before, unless `ciBasePending` is `true`: the base branch's CI is still running, so the verdict is unknown and the card is not flagged (refresh carries over the previous verdict for the same PR when it has one). The board shows such a PR as "CI red, base running".
 
-`isDraft` is `true` for a GitHub draft PR. An open draft routes the card to `self_review` unless the card is in a review status, and never to `mergeable`.
+`isDraft` is `true` for a GitHub draft PR. The board's PR badge reads "Draft" for one, and a draft never raises `ready_to_merge`.
 
 ### QueueEntry (TODO queue)
 
@@ -276,14 +234,6 @@ Sorted by priority, then `at` ascending (longest waiting first, missing timestam
 ### ReviewRequest
 
 `{ id: "owner/repo#n", repo, number, url, title, author, requestedAt: string | null, updatedAt, dismissed: boolean }`. Fetched by `fetchReviewRequests` (one GitHub search per configured identity: open, non-draft PRs in your repos with `review-requested:<you>`, which includes team requests). `requestedAt` is the latest review-request event. A request leaves the list once you submit the review. On a failed fetch the previous list is kept.
-
-### TodoItem
-
-```
-{ key: string, summary: string, jiraUrl: string, createdAt: string | null }
-```
-
-Cards in Jira's To Do status category (or the configured "To Do" status) with no linked PR. Split out before bucket classification runs; never appear in `buckets`. A To Do card that already has a linked PR stays on the board. `blocked` uses the same shape for cards in the Blocked status, which leave the board whether or not they have a PR.
 
 ### UnlinkedPr
 
@@ -390,7 +340,7 @@ The server binds `127.0.0.1:<port>` (loopback only, not reachable from other hos
 
 ## CLI
 
-`server/cli.ts` exposes `init`/`todo`/`status`/`refresh`/`ack`/`move`/`unpin`/`transition`/`comment`/`pr-comment`/`serve`/`open` over this same API surface without a browser. Its core design is dual transport: if `data/server.pid` names a live process and this port, it probes `GET /api/probe` on `127.0.0.1:<port>` with a ~500ms timeout and checks the proof against `data/api-token`; if that succeeds it drives every command through the HTTP endpoints documented above (so a running server's live in-memory state is the one read/mutated); if nothing answers, it operates directly on `data/state.json` via the same `loadState`/`saveState`/`refresh`/`applyAction` modules the server itself uses, so behavior is identical either way — that branch is chosen once per command in `server/ops.ts`, which both the CLI and the MCP server consume, and `ack`/`move` semantics in particular come from a single shared `applyAction` function (`server/actions.ts`) that both the HTTP handler and the CLI call, so the two transports can never drift. Which transport was used is always printed to stderr in human-readable mode. See the README's CLI section for usage examples.
+`server/cli.ts` exposes `init`/`todo`/`status`/`refresh`/`ack`/`transition`/`comment`/`pr-comment`/`serve`/`open` over this same API surface without a browser. Its core design is dual transport: if `data/server.pid` names a live process and this port, it probes `GET /api/probe` on `127.0.0.1:<port>` with a ~500ms timeout and checks the proof against `data/api-token`; if that succeeds it drives every command through the HTTP endpoints documented above (so a running server's live in-memory state is the one read/mutated); if nothing answers, it operates directly on `data/state.json` via the same `loadState`/`saveState`/`refresh`/`applyAction` modules the server itself uses, so behavior is identical either way — that branch is chosen once per command in `server/ops.ts`, which both the CLI and the MCP server consume, and `ack` semantics in particular come from a single shared `applyAction` function (`server/actions.ts`) that both the HTTP handler and the CLI call, so the two transports can never drift. Which transport was used is always printed to stderr in human-readable mode. See the README's CLI section for usage examples.
 
 ## Demo mode
 

@@ -47,7 +47,7 @@ export async function probeServer(port: number, { timeoutMs = 500, token }: { ti
   }
 }
 
-// Split-brain guard for direct-mode WRITES (ack/move, refresh, write-back):
+// Split-brain guard for direct-mode WRITES (ack, refresh, write-back):
 // the probe above can time out while a real server is nonetheless alive
 // (slow response, momentary hiccup), and if direct mode writes state.json in
 // that window, the server's next save silently clobbers it (or vice versa)

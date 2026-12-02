@@ -1,11 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { LocationProvider, useLocation } from 'preact-iso';
 import { useData } from './use-data.js';
-import { BUCKET_LABEL } from './types.js';
-import type { Bucket } from './types.js';
 import { useBoardFilter, BoardStats, BoardFilterBar, BoardList } from './board.js';
 import { Detail } from './detail.js';
-import { Extras, TodoSection, BlockedSection } from './extras.js';
+import { Extras } from './extras.js';
 import { QueuePanel } from './queue.js';
 import { DonePage } from './done.js';
 import { FiledPage } from './filed.js';
@@ -57,25 +55,15 @@ function formatUpdated(iso: string | null): string {
 // Screen-reader text for a successful /api/action call; null for any action
 // shape we don't recognize (nothing is announced rather than something vague).
 function describeAction(body: object): string | null {
-  const b = body as { type?: string; key?: string; bucket?: string };
-  if (!b.key) return null;
-  switch (b.type) {
-    case 'move': {
-      const label = b.bucket && b.bucket in BUCKET_LABEL ? BUCKET_LABEL[b.bucket as Bucket] : b.bucket;
-      return `Moved ${b.key} to ${label}`;
-    }
-    case 'ack': return `Acknowledged ${b.key}`;
-    case 'unpin': return `Unpinned ${b.key}`;
-    default: return null;
-  }
+  const b = body as { type?: string; key?: string };
+  return b.key && b.type === 'ack' ? `Acknowledged ${b.key}` : null;
 }
 
 function AppContent() {
   const { data, loading, refreshing, connError, actionError, actionInFlight, needsLogin, refresh, act, onRefreshed, clearActionError } = useData();
   const [selected, setSelected] = useState<string | null>(null);
-  // Polite announcement for successful actions (moves, acks, unpins) — the
-  // only feedback otherwise is the card silently relocating, which assistive
-  // tech never hears. Failures already announce via the role="alert" banner.
+  // Polite announcement for successful acks — the only feedback otherwise is
+  // the badges silently clearing, which assistive tech never hears. Failures already announce via the role="alert" banner.
   const [announcement, setAnnouncement] = useState('');
   const announceTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
   const announce = useCallback((message: string) => {
@@ -93,7 +81,7 @@ function AppContent() {
     }
     return ok;
   };
-  const board = useBoardFilter(data, announcedAct, actionInFlight);
+  const board = useBoardFilter(data);
   // Key of the row whose activation opened the detail panel, so closing the
   // panel can hand focus back to that row's button (audit M16).
   const openerKey = useRef<string | null>(null);
@@ -263,32 +251,9 @@ function AppContent() {
     );
   }
 
-  const inFlight = Object.values(data.buckets).flat().length;
-  const selectedItem = selected
-    ? Object.values(data.buckets).flat().find(i => i.key === selected) ?? null
-    : null;
-
-  // Acknowledging a Needs Attention card moves it out of that bucket; advance
-  // the selection to the next card still needing attention so triage keeps
-  // flowing. If it was the last one, leave selection as-is (the acked card,
-  // now in another bucket) — the pre-existing fallback behavior.
-  const onAct = async (body: object) => {
-    const b = body as { type?: string; key?: string };
-    let nextKey: string | null = null;
-    // A per-reason ack (a TODO entry's Done) leaves the card where it is
-    // unless that was its last routing reason, and the user never selected
-    // it, so it must not move the selection.
-    if (b.type === 'ack' && !('reason' in b) && data) {
-      const na = data.buckets.needs_attention;
-      const idx = na.findIndex(i => i.key === b.key);
-      if (idx >= 0) {
-        const neighbor = na[idx + 1] ?? na[idx - 1];
-        if (neighbor) nextKey = neighbor.key;
-      }
-    }
-    await announcedAct(body);
-    if (nextKey) setSelected(nextKey);
-  };
+  const items = data.groups.flatMap(g => g.items);
+  const inFlight = items.length;
+  const selectedItem = selected ? items.find(i => i.key === selected) ?? null : null;
 
   return (
     <div class="dashboard">
@@ -358,19 +323,15 @@ function AppContent() {
         ) : path === '/' ? (
           <>
             <div class="animate-in">
-              <QueuePanel data={data} onSelect={selectRow} act={onAct} actionInFlight={actionInFlight} />
+              <QueuePanel data={data} onSelect={selectRow} act={announcedAct} actionInFlight={actionInFlight} />
             </div>
             <BoardStats data={data} />
             <BoardFilterBar board={board} />
             <div class="dashboard-content animate-in delay-3">
               <BoardList data={data} selectedKey={selected} onSelect={selectRow} board={board} />
               {selectedItem && (
-                <Detail item={selectedItem} onClose={closeDetail} act={onAct} actionInFlight={actionInFlight} />
+                <Detail item={selectedItem} onClose={closeDetail} act={announcedAct} actionInFlight={actionInFlight} />
               )}
-            </div>
-            <div class="animate-in delay-3">
-              <TodoSection data={data} />
-              <BlockedSection data={data} />
             </div>
             {data.prLog.length > 0 && (
               <div class="animate-in delay-4">

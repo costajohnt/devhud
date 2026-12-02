@@ -98,7 +98,7 @@ test('cold, warm, and one-changed-PR refreshes stay inside their request bounds'
   expect(cold.byFamily).toEqual({ graphql: SEARCHES, issue_comments: ENRICHED, review_comments: ENRICHED, reviews: ENRICHED });
   expect(gh.calls.filter(c => c.includes('/pulls/') && !c.includes('/comments') && !c.includes('/reviews'))).toEqual([]);
   expect(gh.calls.some(c => c.includes('check-runs'))).toBe(false);
-  const board = Object.values(state.snapshot!.buckets).flat();
+  const board = state.snapshot!.groups.flatMap(g => g.items);
   expect(board).toHaveLength(LINKED);
   expect(board.every(i => i.pr?.ciStatus === 'passing' && i.pr.reviewState === 'approved')).toBe(true);
   expect(board.every(i => i.comments.length === 1)).toBe(true);
@@ -110,7 +110,7 @@ test('cold, warm, and one-changed-PR refreshes stay inside their request bounds'
   const warm = githubStats();
   expect(warm.requests).toBe(SEARCHES);
   expect(warm.byFamily).toEqual({ graphql: SEARCHES });
-  const warmBoard = Object.values(state.snapshot!.buckets).flat();
+  const warmBoard = state.snapshot!.groups.flatMap(g => g.items);
   expect(warmBoard.every(i => i.pr?.reviewState === 'approved' && i.comments.length === 1)).toBe(true);
 
   // One linked PR changed (a new comment bumps updated_at): that PR alone is
@@ -153,7 +153,7 @@ test('a PR that becomes linked after being seen unlinked is enriched, not served
   vi.mocked(fetchJiraCards).mockResolvedValueOnce(cards);
   await refresh({ config, state, quiet: true });
   expect(githubStats().requests).toBe(SEARCHES);
-  expect(Object.values(state.snapshot!.buckets).flat().every(i => i.comments.length === 1)).toBe(true);
+  expect(state.snapshot!.groups.flatMap(g => g.items).every(i => i.comments.length === 1)).toBe(true);
 });
 
 test('a refresh logs its GitHub request count and endpoint breakdown', async () => {

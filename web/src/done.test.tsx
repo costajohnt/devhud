@@ -3,16 +3,13 @@ import { test, expect } from 'vitest';
 import { h, render } from 'preact';
 import { act } from 'preact/test-utils';
 import { DonePage } from './done.js';
-import type { DashboardData, Bucket, Item } from './types.js';
+import type { DashboardData } from './types.js';
 
-const emptyBuckets = (): Record<Bucket, Item[]> => ({
-  needs_attention: [], in_progress: [], self_review: [], waiting_review: [], mergeable: [], qa_ready: [], in_qa: [],
-});
 const done = (key: string, doneAt: string | null) =>
   ({ key, summary: `Summary ${key}`, jiraStatus: 'Done', jiraUrl: `https://j/browse/${key}`, pr: null, doneAt });
 const data = (doneCards: DashboardData['doneCards']): DashboardData => ({
-  updatedAt: null, errors: { jira: null, github: null }, queue: [], reviewRequests: [], buckets: emptyBuckets(),
-  todo: [], blocked: [], filed: [], unlinkedPrs: [], doneCards, doneTotal: doneCards.length,
+  updatedAt: null, errors: { jira: null, github: null }, queue: [], reviewRequests: [], groups: [],
+  filed: [], unlinkedPrs: [], doneCards, doneTotal: doneCards.length,
   newlyDone: [], recentActivity: [], prLog: [],
 });
 

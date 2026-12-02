@@ -3,7 +3,7 @@ import { fetchReviewRequests, requestedAtFor, resetGithubRateLimit } from './git
 import { buildQueue } from './queue.ts';
 import { buildSnapshot } from './refresh.ts';
 import { applyAction } from './actions.ts';
-import { emptyState, emptySnapshot } from './state.ts';
+import { emptyState } from './state.ts';
 import type { Config, GithubConfig, ReviewRequest } from './types.ts';
 
 afterEach(() => { vi.unstubAllGlobals(); resetGithubRateLimit(); });
@@ -52,7 +52,7 @@ test('fetchReviewRequests isolates a failing identity into errors', async () => 
 });
 
 test('review requests become P2 PR-kind queue entries; dismissed ones are skipped', () => {
-  const q = buildQueue(emptySnapshot().buckets, statuses, [rr(), rr({ id: 'o/a#10', number: 10, dismissed: true })]);
+  const q = buildQueue([], statuses, [rr(), rr({ id: 'o/a#10', number: 10, dismissed: true })]);
   expect(q).toEqual([{
     id: 'o/a#9:review_requested', kind: 'pr', key: 'o/a#9', summary: 'Add retries', reason: 'review_requested',
     priority: 2, title: 'Review requested: o/a#9 Add retries (sam)', detail: null, url: 'https://gh/o/a/9', at: '2026-07-02T00:00:00Z',
@@ -64,7 +64,7 @@ test('ack with a PR ref dismisses the request until the PR changes again', () =>
   state.snapshot = buildSnapshot({ cards: [], prs: [], state, config, errors: {}, reviewRequests: [rr()] });
   expect(state.snapshot.queue).toHaveLength(1);
 
-  expect(applyAction({ state, config, type: 'ack', key: 'o/a#9', reason: 'review_requested' })).toEqual({ ok: true, bucket: null });
+  expect(applyAction({ state, config, type: 'ack', key: 'o/a#9', reason: 'review_requested' })).toEqual({ ok: true, jiraStatus: null });
   expect(state.snapshot.queue).toEqual([]);
   expect(state.prs).toEqual({ 'o/a#9': { dismissedAt: '2026-07-03T00:00:00Z' } });
 

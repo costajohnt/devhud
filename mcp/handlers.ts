@@ -6,7 +6,7 @@
 // server/ops.ts, the shared dual-transport layer the CLI uses too — this
 // file only shapes tool results (summaries, untrusted-text notes) on top.
 import { opSnapshot, opRefresh, opAction, opWrite } from '../server/ops.ts';
-import type { Config, Snapshot, Bucket, QueueEntry, WriteResult } from '../server/types.ts';
+import type { Config, Snapshot, QueueEntry, WriteResult } from '../server/types.ts';
 
 export interface Ctx {
   config: Config;
@@ -47,6 +47,7 @@ export async function boardStatus(ctx: Ctx): Promise<BoardStatus | ErrorShape> {
 }
 
 export interface RefreshSummary {
+  // Card count per Jira status group, in board order.
   counts: Record<string, number>;
   errors: { jira: string | null; github: string | null };
   newlyDone: string[];
@@ -55,14 +56,15 @@ export interface RefreshSummary {
 export async function doRefresh(ctx: Ctx): Promise<RefreshSummary | ErrorShape> {
   const payload = await opRefresh(ctx);
   if ('error' in payload) return payload;
-  const counts = Object.fromEntries(Object.entries(payload.buckets).map(([b, items]) => [b, items.length]));
+  // `?? []`: a pre-#171 server still running through an upgrade sends buckets.
+  const counts = Object.fromEntries((payload.groups ?? []).map(g => [g.status, g.items.length]));
   return { counts, errors: payload.errors, newlyDone: payload.newlyDone };
 }
 
 export interface ActionShape {
   ok: true;
-  bucket: Bucket | null;
-  wasPinned?: boolean;
+  // Absent when a pre-#171 server answered (see OpActionResult).
+  jiraStatus?: string | null;
 }
 
 export async function ackCard(ctx: Ctx & { key: string; reason?: string }): Promise<ActionShape | ErrorShape> {
@@ -73,14 +75,6 @@ export async function todoList(ctx: Ctx): Promise<{ queue: QueueEntry[]; updated
   const snap = await opSnapshot(ctx);
   if ('error' in snap) return snap;
   return { queue: snap.queue ?? [], updatedAt: snap.updatedAt, _note: UNTRUSTED_TEXT_NOTE };
-}
-
-export async function moveCard(ctx: Ctx & { key: string; bucket: string }): Promise<ActionShape | ErrorShape> {
-  return await opAction(ctx, { type: 'move', key: ctx.key, bucket: ctx.bucket });
-}
-
-export async function unpinCard(ctx: Ctx & { key: string }): Promise<ActionShape | ErrorShape> {
-  return await opAction(ctx, { type: 'unpin', key: ctx.key });
 }
 
 export async function transitionCard(ctx: Ctx & { key: string; status: string }): Promise<WriteResult> {
@@ -106,7 +100,7 @@ export async function cardComments(ctx: Ctx & { key: string }): Promise<CardComm
   const { key } = ctx;
   const snapshot = await opSnapshot(ctx);
   if ('error' in snapshot) return snapshot;
-  const item = Object.values(snapshot.buckets ?? {}).flat().find(i => i.key === key)
+  const item = (snapshot.groups ?? []).flatMap(g => g.items).find(i => i.key === key)
     ?? (snapshot.doneCards ?? []).find(i => i.key === key) as { key: string; comments?: unknown[]; newComments?: unknown[] } | undefined;
   if (!item) return { error: `no card with key "${key}" found on the current board` };
   return { key: item.key, comments: item.comments ?? [], newComments: item.newComments ?? [], _note: UNTRUSTED_TEXT_NOTE };

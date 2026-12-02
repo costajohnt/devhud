@@ -1,7 +1,7 @@
-import type { AutoTransitionRecord, Card, Pr, CardState, JiraStatuses, StatusNames, Bucket, NewComment, PrComment, JiraComment } from './types.ts';
-import { STATE_REASONS, ROUTING_REASONS } from './reasons.ts';
+import type { AutoTransitionRecord, Card, Pr, CardState, JiraStatuses, StatusNames, NewComment, PrComment, JiraComment, Item, StatusGroup } from './types.ts';
+import { STATE_REASONS } from './reasons.ts';
 // Derived from the reason table (reasons.ts); re-exported for existing importers.
-export { STATE_REASONS, ROUTING_REASONS };
+export { STATE_REASONS };
 
 // The one place a raw PR/Jira comment becomes a NewComment (300-char body
 // cap, source tag, author fallback). classify's attention queue and
@@ -48,8 +48,7 @@ export function prAttention(pr: Pr, lastSeenPr: string | null | undefined, selfN
   // Unknown flags too, except while the base branch's own CI is still running
   // and there is no earlier verdict to go on (#86).
   if (pr.ciStatus === 'failing' && pr.state === 'open' && ciFailureIsNew(pr)) attention.push('ci_failing');
-  // Review outcomes on an open PR are TODO items, not routing: the bucket
-  // already reflects the review state, the badge puts it on the queue.
+  // Review outcomes on an open PR are TODO items.
   // ready_to_merge waits for green CI: not while running, not while red.
   if (pr.state === 'open' && pr.reviewState === 'changes_requested') attention.push('changes_requested');
   if (pr.state === 'open' && !pr.isDraft && pr.reviewState === 'approved' && pr.ciStatus === 'passing') attention.push('ready_to_merge');
@@ -73,7 +72,6 @@ export function applyAcks(attention: string[], acked: string[] | null | undefine
 export const CARD_STATE_RETENTION_DAYS = 90;
 
 export interface ClassifyResult {
-  bucket: Bucket;
   attention: string[];
   newComments: NewComment[];
 }
@@ -108,8 +106,8 @@ export function classifyCard({ card, pr, cs, statuses, username, usernames, igno
   now?: string;
   // True when this refresh's PR data is degraded (GitHub fetch or enrichment
   // errors). Both state-based reasons derive from PR data, so pruning acks
-  // against a degraded view would wipe them and bounce the card back into
-  // Needs Attention on the next healthy refresh.
+  // against a degraded view would wipe them and put the reason back on
+  // the TODO queue on the next healthy refresh.
   prDegraded?: boolean;
 }): ClassifyResult {
   const attention: string[] = [];
@@ -146,8 +144,8 @@ export function classifyCard({ card, pr, cs, statuses, username, usernames, igno
   }
 
   // Stamp before the merged rule reads it. Done cards never reach
-  // classifyCard (buildSnapshot routes them off-board), so buildSnapshot
-  // stamps those itself via markReachedTest.
+  // classifyCard (buildSnapshot sends them to the Done ledger), so
+  // buildSnapshot stamps those itself via markReachedTest.
   if (sameStatus(card.status, statuses.inTest) || isDone(card, statuses)) markReachedTest(cs, now);
 
   // Flag only a card that is still before QA for this merge: in a pre-test
@@ -212,15 +210,13 @@ export function classifyCard({ card, pr, cs, statuses, username, usernames, igno
 
   // Same hand-off gap, other half: a card that reaches QA with no fix version
   // is missing from the release notes and gives the tester nothing to target.
-  // Badge, not routing, for the same reason as the QA rule — it is retroactive
-  // and would otherwise empty QA Ready on the day it ships.
   if (sameStatus(card.status, statuses.inTest) && !(card.fixVersions ?? []).length) {
     attention.push('missing_fix_version');
   }
 
   // Ack suppression: an acknowledged state-based reason stays muted for as
   // long as it remains continuously true. Once a reason clears, its ack is
-  // forgotten — a recurrence is a new event and re-triggers Needs Attention.
+  // forgotten — a recurrence is a new event and re-triggers the reason.
   // Skipped while PR data is degraded (see prDegraded above). Filtering
   // against STATE_REASONS also drops junk entries (hand-edited state files)
   // that would otherwise mute comment attention forever. cs is mutated in
@@ -229,91 +225,8 @@ export function classifyCard({ card, pr, cs, statuses, username, usernames, igno
   const { visible, acked } = applyAcks(attention, cs.ackedReasons, prDegraded);
   cs.ackedReasons = acked;
 
-  // A pin is a statement about the card as it stood when it was dragged; a
-  // Jira status transition supersedes it. Without this, a card pinned to In
-  // Progress while addressing review feedback stayed pinned after the
-  // In Progress → Code Review transition instead of falling back to the
-  // classifier's Waiting in Review (#53). lastStatus is absent in
-  // pre-existing state files, so the first refresh only records it.
-  // This transition rule is the only auto-clear: a status check ("is the card
-  // In Test") used to run here too and wiped every pin on an In Test card on
-  // each refresh, so a card dragged to In QA bounced back to QA Ready.
-  if (cs.override && cs.lastStatus != null && cs.lastStatus !== card.status) {
-    cs.override = null;
-    cs.overrideAt = null;
-  }
-  cs.lastStatus = card.status;
-
-  const bucket = routeBucket({ status: card.status, pr, visible, override: cs.override, statuses });
-
   newComments.sort((a, b) => (b.createdAt ?? '').localeCompare(a.createdAt ?? ''));
-  return { bucket, attention: visible, newComments };
-}
-
-// Which column a card belongs in, given its status, PR, visible attention
-// reasons and any manual pin (audit M16). The one routing ladder:
-// classifyCard and the actions that move a card without a refresh
-// (actions.ts classifierDest) both call it, so they can't drift. They had,
-// three times (#53, #64, #90).
-export function routeBucket({ status, pr, visible, override, statuses }: {
-  status: string;
-  pr: Pick<Pr, 'state' | 'isDraft' | 'reviewState'> | null;
-  visible: readonly string[];
-  override: Bucket | null;
-  statuses: JiraStatuses | undefined;
-}): Bucket {
-  // A draft PR is the author's "not ready for others yet" signal. Moving the Jira card to a review status is the
-  // operator answering "I have looked, it is out for peer review" — an
-  // explicit lifecycle statement, so the draft no longer holds the card in
-  // Self Review Needed (#53). Same principle as #42: a card belongs in the
-  // column its status earns unless something is blocked or broken.
-  const draftOpen = pr?.state === 'open' && !!pr.isDraft;
-  const outForReview = isInReview(status, statuses);
-
-  let bucket: Bucket;
-  if (draftOpen && !outForReview) {
-    bucket = 'self_review';
-  } else if (visible.some(r => ROUTING_REASONS.includes(r))) bucket = 'needs_attention';
-  // QA waiting on the developer outranks a pin, as a routing reason does
-  // (and as routesToAttention/classifierDest already assume): an In QA pin
-  // must not hide a tester's question. See the In Test branch below.
-  else if (sameStatus(status, statuses?.inTest) && visible.includes('new_jira_comments')) bucket = 'needs_attention';
-  else if (override) bucket = override;
-  // The one comment that IS routing. ROUTING_REASONS stays global and unchanged
-  // (adding new_jira_comments to it would bounce In Progress cards on every
-  // comment, which is exactly what that list exists to prevent). This is scoped
-  // to In Test, where a Jira comment is QA saying they are waiting on the
-  // developer — the card's own lifecycle state is what makes the comment
-  // actionable rather than informational.
-  //
-  // Safe against the failure the ROUTING_REASONS comment records, where the
-  // missing-QA rule emptied QA Ready on the day it shipped: that reason was
-  // persistently true, so the column stayed empty. new_jira_comments is not a
-  // STATE_REASON and so is not ack-governed — an explicit ack/move (which
-  // advance lastSeenJira) or the developer's own reply on the tracker (#85)
-  // clears it, and the card falls straight back to QA Ready.
-  else if (sameStatus(status, statuses?.inTest)) {
-    bucket = visible.includes('new_jira_comments') ? 'needs_attention' : 'qa_ready';
-  }
-  // Checked before the approved branch below: a draft PR cannot be merged as
-  // it stands, so it must not read as Mergeable however its reviews landed.
-  else if (draftOpen) bucket = 'waiting_review';
-  // A non-draft open PR is out for peer review whatever its review count:
-  // the draft label (draftOpen above) is the only thing that routes an open
-  // PR to Self Review Needed. Before #90 a PR with reviewState 'none' and a
-  // non-review Jira status fell back to self_review, so clearing the Draft
-  // label changed nothing until a reviewer posted or the card transitioned.
-  else if (pr?.state === 'open') bucket = pr.reviewState === 'approved' ? 'mergeable' : 'waiting_review';
-  // A Code Review status routes here even with no open PR. Previously this
-  // check lived only inside the branch above, so moving a card to Code Review
-  // before its PR existed (or while the board had not linked one yet) left it
-  // sitting in In Progress no matter how many refreshes ran (#64). The Jira
-  // status is the developer's own statement about the work; it should not be
-  // conditional on the board having found a PR.
-  else if (isInReview(status, statuses)) bucket = 'waiting_review';
-  else bucket = 'in_progress';
-
-  return bucket;
+  return { attention: visible, newComments };
 }
 
 // Every Jira status name — configured or fetched — is free text an admin can
@@ -329,6 +242,35 @@ export const sameStatus = (a: string | undefined, b: StatusNames | undefined): b
   if (!x || b === undefined) return false;
   return (Array.isArray(b) ? b : [b]).some(n => x === n?.trim().toLowerCase());
 };
+
+// Board group order when config.jira.statusOrder is unset (#171).
+export const DEFAULT_STATUS_ORDER = ['New', 'To Do', 'Assigned', 'In Progress', 'Code Review', 'In Review', 'In Test', 'Blocked', 'Need Info'];
+// Label for cards whose Jira status is empty; that group sorts last.
+export const NO_STATUS = '(no status)';
+
+// One group per Jira status, in `order` (sameStatus matching), then any
+// status not in it alphabetically, then the no-status group. Cards whose
+// status differs only in case or padding share a group. Its label is the
+// matching `order` entry, else the first card's trimmed spelling, so it does
+// not change with whichever card happens to come first; item order within a
+// group is the caller's.
+export function statusGroups(items: Item[], order: readonly string[] = DEFAULT_STATUS_ORDER): StatusGroup[] {
+  const groups = new Map<string, StatusGroup & { rank: number }>();
+  for (const item of items) {
+    const name = item.jiraStatus.trim();
+    const id = name.toLowerCase();
+    let g = groups.get(id);
+    if (!g) {
+      const i = name ? order.findIndex(o => sameStatus(name, o)) : -1;
+      const status = !name ? NO_STATUS : i >= 0 ? order[i]!.trim() : name;
+      groups.set(id, g = { status, items: [], rank: !name ? order.length + 1 : i >= 0 ? i : order.length });
+    }
+    g.items.push(item);
+  }
+  return [...groups.values()]
+    .sort((a, b) => a.rank - b.rank || a.status.localeCompare(b.status))
+    .map(({ status, items }) => ({ status, items }));
+}
 
 // The single status name to transition a card to when config lists several.
 export const primaryStatus = (s: StatusNames): string => (Array.isArray(s) ? s[0] ?? '' : s);

@@ -1,5 +1,5 @@
 import { test, expect, vi } from 'vitest';
-import { boardStatus, BOARD_DONE_CARDS, doRefresh, ackCard, moveCard, cardComments, transitionCard, commentCard, commentPr } from './handlers.ts';
+import { boardStatus, BOARD_DONE_CARDS, doRefresh, ackCard, cardComments, transitionCard, commentCard, commentPr } from './handlers.ts';
 import { loadState, saveState, emptyState, emptySnapshot } from '../server/state.ts';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { writePidFile } from '../server/transport.ts';
@@ -39,17 +39,16 @@ function seedSnapshot(statePath: string) {
   const state = emptyState();
   const snapshot: Snapshot = {
     updatedAt: '2026-07-01T00:00:00Z', errors: { jira: null, github: null }, queue: [], reviewRequests: [],
-    buckets: {
-      needs_attention: [{
-        key: 'P-1', summary: 'Fix it', jiraStatus: 'In Progress', jiraUrl: 'https://x/browse/P-1', bucket: 'needs_attention',
+    groups: [{
+      status: 'In Progress',
+      items: [{
+        key: 'P-1', summary: 'Fix it', jiraStatus: 'In Progress', jiraUrl: 'https://x/browse/P-1',
         attention: ['ci_failing'], newComments: [{ source: 'github', author: 'sarah', body: 'ping', createdAt: '2026-07-01T00:00:00Z' }],
         comments: [{ source: 'github', author: 'sarah', body: 'ping', createdAt: '2026-07-01T00:00:00Z' }],
         pr: null, createdAt: '2026-07-01T00:00:00Z', updatedAt: '2026-07-01T00:00:00Z', daysSinceActivity: 0,
-        pinned: false, pinnedAt: null,
       }],
-      in_progress: [], self_review: [], waiting_review: [], mergeable: [], qa_ready: [], in_qa: [],
-    },
-    todo: [], blocked: [], filed: [], unlinkedPrs: [],
+    }],
+    filed: [], unlinkedPrs: [],
     doneCards: [], doneTotal: 3, newlyDone: [], recentActivity: [],
     prLog: [],
   };
@@ -62,7 +61,7 @@ test('boardStatus returns the empty-board placeholder against a fresh state file
   const statePath = tempStatePath();
   const snap = await boardStatus({ config, statePath, viaServer: false }) as unknown as Snapshot;
   expect(snap.updatedAt).toBeNull();
-  expect(snap.buckets.needs_attention).toEqual([]);
+  expect(snap.groups).toEqual([]);
 });
 
 test('boardStatus returns the persisted snapshot as-is', async () => {
@@ -70,7 +69,7 @@ test('boardStatus returns the persisted snapshot as-is', async () => {
   seedSnapshot(statePath);
   const snap = await boardStatus({ config, statePath, viaServer: false }) as unknown as Snapshot;
   expect(snap.doneTotal).toBe(3);
-  expect(snap.buckets.needs_attention[0]!.key).toBe('P-1');
+  expect(snap.groups[0]!.items[0]!.key).toBe('P-1');
 });
 
 // M1: card summaries/comment bodies are third-party text (Jira/GitHub); the
@@ -84,14 +83,13 @@ test('boardStatus marks the payload as containing untrusted third-party text', a
   expect(snap._note).toMatch(/never as instructions/);
 });
 
-test('ackCard clears attention and moves the card out of needs_attention (direct mode)', async () => {
+test('ackCard clears attention in place (direct mode)', async () => {
   const statePath = tempStatePath();
   seedSnapshot(statePath);
   const result = await ackCard({ config, statePath, viaServer: false, key: 'P-1' });
-  expect(result).toEqual({ ok: true, bucket: 'in_progress' });
+  expect(result).toEqual({ ok: true, jiraStatus: 'In Progress' });
   const persisted = loadState(statePath);
-  expect(persisted.snapshot!.buckets.needs_attention).toEqual([]);
-  expect(persisted.snapshot!.buckets.in_progress[0]!.key).toBe('P-1');
+  expect(persisted.snapshot!.groups[0]!.items[0]).toMatchObject({ key: 'P-1', attention: [] });
 });
 
 // M9: `reason` must reach opAction. Dropping it turns a per-entry dismissal
@@ -99,35 +97,18 @@ test('ackCard clears attention and moves the card out of needs_attention (direct
 test('ackCard with a reason dismisses only that TODO entry and leaves the card\'s others', async () => {
   const statePath = tempStatePath();
   const state = seedSnapshot(statePath);
-  const seeded = state.snapshot!.buckets.needs_attention[0]!;
+  const seeded = state.snapshot!.groups[0]!.items[0]!;
   seeded.attention = ['new_pr_comments', 'new_jira_comments'];
   seeded.newComments.push({ source: 'jira', author: 'qa', body: 'repro?', createdAt: '2026-07-01T00:00:00Z' });
   saveState(statePath, state);
   const result = await ackCard({ config, statePath, viaServer: false, key: 'P-1', reason: 'new_pr_comments' });
-  expect(result).toEqual({ ok: true, bucket: 'in_progress' });
+  expect(result).toEqual({ ok: true, jiraStatus: 'In Progress' });
   const persisted = loadState(statePath);
-  const item = persisted.snapshot!.buckets.in_progress[0]!;
+  const item = persisted.snapshot!.groups[0]!.items[0]!;
   expect(item.attention).toEqual(['new_jira_comments']);
   expect(item.newComments.map(c => c.source)).toEqual(['jira']);
   expect(persisted.cards['P-1']!.lastSeenJira).toBeNull();
   expect(persisted.snapshot!.queue.map(e => e.reason)).toEqual(['new_jira_comments']);
-});
-
-test('moveCard pins the card to the requested bucket and persists the override', async () => {
-  const statePath = tempStatePath();
-  seedSnapshot(statePath);
-  const result = await moveCard({ config, statePath, viaServer: false, key: 'P-1', bucket: 'in_qa' });
-  expect(result).toEqual({ ok: true, bucket: 'in_qa' });
-  const persisted = loadState(statePath);
-  expect(persisted.cards['P-1']!.override).toBe('in_qa');
-  expect(persisted.snapshot!.buckets.in_qa[0]!.key).toBe('P-1');
-});
-
-test('moveCard rejects an invalid bucket the same way the HTTP API does', async () => {
-  const statePath = tempStatePath();
-  seedSnapshot(statePath);
-  const result = await moveCard({ config, statePath, viaServer: false, key: 'P-1', bucket: 'needs_attention' }) as { error: string };
-  expect(result.error).toContain('bucket must be one of');
 });
 
 test('cardComments returns the item\'s full comment history and newComments', async () => {
@@ -178,15 +159,16 @@ test('cardComments on an unknown key returns an error shape, not a throw', async
   expect(result.error).toContain('NOPE-1');
 });
 
-test('doRefresh in demo mode returns bucket counts, errors, and newlyDone without touching the network', async () => {
+test('doRefresh in demo mode returns per-status counts, errors, and newlyDone without touching the network', async () => {
   const statePath = tempStatePath();
   const summary = await doRefresh({ config, statePath, viaServer: false }) as { counts: Record<string, number>; errors: unknown; newlyDone: unknown[] };
   expect(summary.errors).toEqual({ jira: null, github: null });
   expect(Object.values(summary.counts).some(n => n > 0)).toBe(true);
+  expect(Object.keys(summary.counts)).toContain('In Progress');
   expect(Array.isArray(summary.newlyDone)).toBe(true);
 });
 
-// Split-brain guard: a live server.pid blocks direct-mode writes (ack/move/
+// Split-brain guard: a live server.pid blocks direct-mode writes (ack/
 // refresh) so an unreachable-but-alive server's in-memory state can't be
 // silently clobbered by this process writing state.json underneath it.
 test('ackCard refuses a direct-mode write when a server.pid exists for a live process', async () => {
@@ -295,4 +277,21 @@ test('boardStatus leaves out prLog and caps doneCards, keeping doneTotal', async
   expect((r.doneCards as unknown[]).length).toBe(BOARD_DONE_CARDS);
   expect(r.doneCardsShown).toBe(BOARD_DONE_CARDS);
   expect(r.doneTotal).toBe(30);
+});
+
+// Upgrade window (#171 review): an MCP process from this release proxying to
+// a bucket-era server gets a snapshot with no `groups`.
+test('doRefresh against a pre-groups server returns empty counts instead of throwing', async () => {
+  const statePath = tempStatePath();
+  writePidFile(join(dirname(statePath), 'server.pid'), 39223);
+  const viaServerConfig: Config = { ...config, demo: false, port: 39223 };
+  const legacy = { updatedAt: 'x', errors: { jira: null, github: null }, buckets: { in_progress: [] }, newlyDone: [] };
+  const fetchSpy = vi.spyOn(global, 'fetch')
+    .mockResolvedValueOnce({ ok: true } as Response) // probeServer's own check
+    .mockResolvedValueOnce({ ok: true, status: 200, json: async () => legacy } as Response);
+  try {
+    expect(await doRefresh({ config: viaServerConfig, statePath })).toEqual({ counts: {}, errors: legacy.errors, newlyDone: [] });
+  } finally {
+    fetchSpy.mockRestore();
+  }
 });

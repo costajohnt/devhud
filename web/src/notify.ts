@@ -23,10 +23,10 @@ export interface NotifyDecision {
 }
 
 /**
- * Which cards warrant a notification, given the keys that were in
- * needs_attention last time.
+ * Which entries warrant a notification, given the keys that were on the
+ * TODO queue last time.
  *
- * Keyed on card identity, not the bucket's length: a count comparison misses
+ * Keyed on entry identity, not the queue's length: a count comparison misses
  * the case where one card is acked and another arrives in the same refresh
  * (count unchanged, but there IS something new), and double-fires when a card
  * leaves and comes back.
