@@ -31,10 +31,10 @@ test('a card-less open PR feeds the queue with its own reasons, keyed by PR ref'
   const state = upgraded();
   const snap = build(state, [pr(), pr({ number: 5, state: 'merged', mergedAt: '2026-07-04T00:00:00Z' })]);
   expect(snap.unlinkedPrs.map(u => u.number)).toEqual([4]);
-  expect(snap.queue.map(e => [e.kind, e.key, e.reason, e.priority])).toEqual([
-    ['pr', 'o/r#4', 'ci_failing', 1],
+  expect(snap.needsAttention.map(e => [e.kind, e.key, e.reason, e.priority])).toEqual([
     ['pr', 'o/r#4', 'changes_requested', 1],
-    ['pr', 'o/r#4', 'new_pr_comments', 2],
+    ['pr', 'o/r#4', 'ci_failing', 2],
+    ['pr', 'o/r#4', 'new_pr_comments', 3],
   ]);
   const comments = snap.queue[2]!;
   expect(comments.title).toBe('1 new PR comment from amy');
@@ -50,8 +50,8 @@ test('acking a card-less PR entry dismisses just that reason and survives the ne
 
   const again = build(state, [pr()]);
   expect(again.queue.map(e => e.reason)).toEqual(['ci_failing']);
-  // A new comment after the ack flags again; the review state stays muted
-  // while it is continuously true.
+  // A new comment after the ack flags again; the change request stays muted
+  // while no newer review comes in.
   const later = build(state, [pr({ comments: [...pr().comments, { author: 'amy', body: 'ping', createdAt: new Date(Date.now() + 60_000).toISOString() }] })]);
   expect(later.queue.map(e => e.reason)).toEqual(['ci_failing', 'new_pr_comments']);
 });
@@ -61,7 +61,7 @@ test('a reason the PR does not show, or an unknown PR, records nothing', () => {
   build(state, [pr({ ciStatus: 'passing', reviewState: 'none', comments: [] })]);
   expect(applyAction({ state, config, type: 'ack', key: 'o/r#4', reason: 'ci_failing' })).toEqual({ ok: true, jiraStatus: null });
   expect(applyAction({ state, config, type: 'ack', key: 'o/r#99', reason: 'ci_failing' })).toEqual({ ok: true, jiraStatus: null });
-  expect(state.ownPrs!['o/r#4']!.ackedReasons ?? null).toBeNull();
+  expect(state.ownPrs!['o/r#4']!.acks ?? null).toBeNull();
   expect(state.ownPrs!['o/r#99']).toBeUndefined();
 });
 
@@ -80,7 +80,7 @@ test('ownPrs is pruned when a PR closes, but kept while its repo is degraded', (
 test('first refresh after the upgrade treats existing card-less PR comments as seen', () => {
   const state = emptyState();
   const snap = build(state, [pr()]);
-  expect(snap.queue.map(e => e.reason)).toEqual(['ci_failing', 'changes_requested']);
+  expect(snap.queue.map(e => e.reason)).toEqual(['changes_requested', 'ci_failing']);
 });
 
 // Review finding: acked comments came back when a PR gained or lost its card.

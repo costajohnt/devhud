@@ -31,7 +31,7 @@ class StubEventSource {
 
 const snap = (updatedAt: string | null, newlyDone: string[] = []): DashboardData => ({
   updatedAt,
-  errors: { jira: null, github: null }, queue: [], reviewRequests: [],
+  errors: { jira: null, github: null }, needsAttention: [], queue: [], reviewRequests: [],
   groups: [], filed: [], unlinkedPrs: [], doneCards: [], doneTotal: 0, newlyDone, recentActivity: [],
   prLog: [],
 });

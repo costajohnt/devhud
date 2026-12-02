@@ -89,6 +89,13 @@ function AppContent() {
     openerKey.current = key;
     setSelected(key);
   };
+  // A Needs Attention entry opens its card and scrolls the card's row (in
+  // its status group) into view, so the link between the two is visible.
+  const selectFromAttention = (key: string) => {
+    selectRow(key);
+    [...document.querySelectorAll<HTMLElement>('.pr-row-main')].find(b => b.dataset.rowKey === key)
+      ?.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+  };
   const closeDetail = () => {
     const candidates = [openerKey.current, selected];
     setSelected(null);
@@ -147,13 +154,13 @@ function AppContent() {
   }, []);
 
   // Glanceable tab title: a backgrounded tab shows "(2) devhud" when two
-  // things are on the TODO queue.
+  // things need attention.
   useEffect(() => {
-    const n = data?.queue.length ?? 0;
+    const n = data?.needsAttention.length ?? 0;
     document.title = n > 0 ? `(${n}) devhud` : 'devhud';
   }, [data]);
 
-  // Desktop notification when a new entry lands on the TODO queue. The title
+  // Desktop notification when a new entry lands in Needs Attention. The title
   // badge above only helps if the tab is on screen; this is what makes
   // leave-it-running mode work when it isn't. All the rules (skip the connect
   // replay, key-based rather than count-based, only while hidden) live in
@@ -161,7 +168,7 @@ function AppContent() {
   const seenAttention = useRef<string[] | undefined>(undefined);
   useEffect(() => {
     if (!data) return;
-    const cards = data.queue.map(e => ({ key: e.id, summary: `${e.key}: ${e.title}` }));
+    const cards = data.needsAttention.map(e => ({ key: e.id, summary: `${e.key}: ${e.title}` }));
     const { fire, next } = decideNotification(seenAttention.current, cards, {
       enabled: notifyOn,
       permission: notificationPermission(),
@@ -279,10 +286,10 @@ function AppContent() {
                 onClick={() => { void flipNotify(); }}
                 type="button"
                 aria-pressed={notifyOn}
-                aria-label={notifyOn ? 'Turn off TODO notifications' : 'Turn on TODO notifications'}
+                aria-label={notifyOn ? 'Turn off Needs Attention notifications' : 'Turn on Needs Attention notifications'}
                 title={notifyOn
-                  ? 'Notifying when something lands on your TODO list'
-                  : 'Notify me when something lands on my TODO list'}
+                  ? 'Notifying when something needs your attention'
+                  : 'Notify me when something needs my attention'}
               >
                 {notifyOn ? '🔔' : '🔕'}
               </button>
@@ -323,7 +330,7 @@ function AppContent() {
         ) : path === '/' ? (
           <>
             <div class="animate-in">
-              <QueuePanel data={data} onSelect={selectRow} act={announcedAct} actionInFlight={actionInFlight} />
+              <QueuePanel data={data} onSelect={selectFromAttention} act={announcedAct} actionInFlight={actionInFlight} />
             </div>
             <BoardStats data={data} />
             <BoardFilterBar board={board} />

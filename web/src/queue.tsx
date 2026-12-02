@@ -1,11 +1,9 @@
 import type { DashboardData, QueueEntry } from './types.js';
 import { ago } from './board.js';
 
-const PRIORITY: Record<QueueEntry['priority'], { text: string; cls: string }> = {
-  1: { text: 'P1', cls: 'pill pill--red' },
-  2: { text: 'P2', cls: 'pill pill--amber' },
-  3: { text: 'P3', cls: 'pill pill--blue' },
-};
+// Rank pill (server/reasons.ts): red for changes requested, QA rejected and
+// red CI, blue for the FYI rank, amber between.
+const rankPill = (p: number) => ({ text: `P${p}`, cls: `pill ${p <= 2 ? 'pill--red' : p >= 7 ? 'pill--blue' : 'pill--amber'}` });
 
 function QueueText({ e }: { e: QueueEntry }) {
   return (
@@ -16,21 +14,22 @@ function QueueText({ e }: { e: QueueEntry }) {
   );
 }
 
-// The ranked TODO queue: what needs the developer right now, across every
-// in-flight card. Server-built (server/queue.ts); this only renders it.
-// "Done" acks just that entry, so the card's other entries stay put.
+// Needs Attention (#172): what needs the developer right now, across every
+// in-flight card, ranked. Server-built (server/queue.ts); this only renders
+// it. "Done" acks just that entry, so the card's other entries stay put; a
+// newer event brings it back.
 export function QueuePanel({ data, onSelect, act, actionInFlight }: {
   data: DashboardData;
   onSelect: (key: string) => void;
   act: (body: object) => Promise<unknown>;
   actionInFlight: boolean;
 }) {
-  const queue = data.queue;
+  const queue = data.needsAttention;
   return (
     <section id="queue" class="pr-section queue" aria-labelledby="queue-title">
       <div class="pr-section-header">
         <span class={`pr-section-dot ${queue.length ? 'red' : 'muted'}`} />
-        <h2 id="queue-title" class="pr-section-title">TODO</h2>
+        <h2 id="queue-title" class="pr-section-title">Needs Attention</h2>
         <span class="pr-section-count">{queue.length}</span>
       </div>
       {queue.length === 0 ? (
@@ -39,7 +38,7 @@ export function QueuePanel({ data, onSelect, act, actionInFlight }: {
         <ol class="queue-list">
           {queue.map(e => (
             <li key={e.id} class="pr-row queue-row">
-              <span class={PRIORITY[e.priority].cls}>{PRIORITY[e.priority].text}</span>
+              <span class={rankPill(e.priority).cls}>{rankPill(e.priority).text}</span>
               {/* No kind = a queue saved before review requests existed: a card. */}
               {e.kind !== 'pr' ? (
                 <button type="button" class="pr-row-main queue-main" onClick={() => onSelect(e.key)} title={e.summary}>

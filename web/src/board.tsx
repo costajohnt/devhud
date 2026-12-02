@@ -8,8 +8,8 @@ export const ago = (iso: string | null) => {
   return d <= 0 ? 'today' : `${d}d ago`;
 };
 
-// Attention reasons (CI failing, unseen comments, hand-off gaps). PR state
-// and review live in prBadge, so this pill only carries what needs a look.
+// What needs a look (CI failing, unseen comments) and the quiet hand-off
+// flags. PR state and review live in prBadge.
 function pill(item: Item): { text: string; cls: string } | null {
   // Driven by the PR fact, not the attention flag: acknowledging mutes the
   // queue entry, but red CI is still red and must stay visible.
@@ -24,7 +24,7 @@ function pill(item: Item): { text: string; cls: string } | null {
   // Both hand-off gaps share one pill: they are fixed in the same sitting,
   // and two amber pills competing for the single pill slot would just hide
   // one of them.
-  const handoff = ['missing_qa_instructions', 'missing_fix_version'].filter(r => item.attention.includes(r));
+  const handoff = ['missing_qa_instructions', 'missing_fix_version'].filter(r => item.flags?.includes(r));
   if (handoff.length === 2) return { text: 'No Fix Version or QA', cls: 'pill pill--amber' };
   if (handoff[0] === 'missing_qa_instructions') return { text: 'No QA Instructions', cls: 'pill pill--amber' };
   if (handoff[0] === 'missing_fix_version') return { text: 'No Fix Version', cls: 'pill pill--amber' };
@@ -188,9 +188,11 @@ export function BoardList({ data, selectedKey, onSelect, board }:
                 // <a> nested an interactive control inside a button, which
                 // ARIA forbids (audit M15). The link stays its own tab stop
                 // beside the button.
+                // pr-row--attention: the card has an entry in Needs Attention
+                // (#172); it stays in its status group, marked.
                 <div
                   key={i.key}
-                  class={`pr-row ${selectedKey === i.key ? 'pr-row--selected' : ''}`}
+                  class={`pr-row ${selectedKey === i.key ? 'pr-row--selected' : ''} ${i.attention.length ? 'pr-row--attention' : ''}`}
                   onClick={() => onSelect(i.key)}
                 >
                   <button
@@ -210,6 +212,7 @@ export function BoardList({ data, selectedKey, onSelect, board }:
                       }
                     }}
                   >
+                    {i.attention.length > 0 && <span class="attention-dot" role="img" aria-label="Needs attention" />}
                     <span class="pr-row-id">{i.key}</span>
                     <span class="pr-row-title">{i.summary}</span>
                   </button>

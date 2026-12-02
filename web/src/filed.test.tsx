@@ -6,7 +6,7 @@ import { FiledPage } from './filed.js';
 import type { DashboardData } from './types.js';
 
 const data = (overrides: Partial<DashboardData> = {}): DashboardData => ({
-  updatedAt: null, errors: { jira: null, github: null }, queue: [], reviewRequests: [], groups: [],
+  updatedAt: null, errors: { jira: null, github: null }, needsAttention: [], queue: [], reviewRequests: [], groups: [],
   filed: [], unlinkedPrs: [], doneCards: [], doneTotal: 0, newlyDone: [], recentActivity: [], prLog: [],
   ...overrides,
 });

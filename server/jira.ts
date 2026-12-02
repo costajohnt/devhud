@@ -91,12 +91,19 @@ export function statusCategory(key: string | undefined): Card['statusCategory'] 
   return key === 'new' || key === 'indeterminate' || key === 'done' ? key : '';
 }
 
+interface RawJiraUser { displayName?: string; accountId?: string; accountType?: string }
+
 interface RawJiraComment {
   id?: string;
-  author?: { displayName?: string; accountId?: string };
+  author?: RawJiraUser;
   body?: AdfNode;
   created?: string;
 }
+
+// Tracker automation (#173): Jira app accounts, Automation for Jira among
+// them. The name check covers a response without accountType.
+const isAutomation = (u: RawJiraUser | undefined): boolean =>
+  u?.accountType === 'app' || /automation for jira/i.test(u?.displayName ?? '');
 
 const mapComment = (c: RawJiraComment): JiraComment => ({
   ...(c.id ? { id: String(c.id) } : {}),
@@ -104,7 +111,42 @@ const mapComment = (c: RawJiraComment): JiraComment => ({
   authorId: c.author?.accountId ?? '',
   body: adfToText(c.body).trim(),
   createdAt: iso(c.created),
+  ...(isAutomation(c.author) ? { automation: true } : {}),
 });
+
+// One status transition from an issue's changelog. id is the changelog
+// entry's id: the event a status_changed or qa_rejected ack is scoped to.
+export interface StatusChange {
+  id: string;
+  to: string;
+  at: string;
+  authorId: string;
+  author: string;
+  automation: boolean;
+}
+
+// The issue's status transitions, oldest first, from the newest changelog
+// page (the endpoint pages oldest first). Recent transitions are all any
+// caller needs: did the card go through In Test after a merge
+// (writeback.ts), and who made the latest move (refresh.ts).
+export async function fetchStatusChanges(cfg: JiraConfig, key: string): Promise<StatusChange[]> {
+  type Page = { total?: number; values?: { id?: string | number; created?: string; author?: RawJiraUser; items?: { field?: string; toString?: string | null }[] }[] };
+  const auth = basicAuth(cfg);
+  const page = async (startAt: number) => {
+    const url = new URL(`/rest/api/3/issue/${encodeURIComponent(key)}/changelog`, cfg.baseUrl);
+    url.searchParams.set('startAt', String(startAt));
+    url.searchParams.set('maxResults', '100');
+    return await (await jiraFetch(url, auth)).json() as Page;
+  };
+  let p = await page(0);
+  if ((p.total ?? 0) > 100) p = await page((p.total ?? 0) - 100);
+  return (p.values ?? []).flatMap(h => (h.items ?? [])
+    .filter(i => i.field === 'status' && i.toString && h.created)
+    .map(i => ({
+      id: String(h.id ?? h.created), to: i.toString!, at: h.created!,
+      authorId: h.author?.accountId ?? '', author: h.author?.displayName ?? '', automation: isAutomation(h.author),
+    })));
+}
 
 export function mapIssue(issue: RawJiraIssue, cfg: JiraConfig): Card {
   const f = issue.fields;

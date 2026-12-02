@@ -23,7 +23,7 @@ const item = (overrides: Partial<Item> = {}): Item => ({
 
 // Groups in the order given, as the server sends them.
 const data = (groups: Record<string, Item[]> = {}): DashboardData => ({
-  updatedAt: '2026-08-01T00:00:00Z', errors: { jira: null, github: null }, queue: [], reviewRequests: [],
+  updatedAt: '2026-08-01T00:00:00Z', errors: { jira: null, github: null }, needsAttention: [], queue: [], reviewRequests: [],
   groups: Object.entries(groups).map(([status, items]) => ({ status, items })),
   filed: [], unlinkedPrs: [], doneCards: [], doneTotal: 3, newlyDone: [], recentActivity: [], prLog: [],
 });
@@ -201,9 +201,19 @@ test('prBadge: draft/open/merged/closed, with CI and review only while open', ()
   expect(prBadge(pr({ state: 'closed' })).text).toBe('Closed');
 });
 
+// A quiet flag since #173: a pill on the card, no Needs Attention highlight.
 test('a card missing QA instructions wears a pill', () => {
-  mountList(data({ 'In Test': [item({ key: 'P-1', jiraStatus: 'In Test', attention: ['missing_qa_instructions'] })] }));
+  mountList(data({ 'In Test': [item({ key: 'P-1', jiraStatus: 'In Test', flags: ['missing_qa_instructions'] })] }));
   expect([...host.querySelectorAll('.pill')].map(p => p.textContent)).toEqual(['No QA Instructions']);
+  expect(host.querySelector('.pr-row--attention')).toBeNull();
+});
+
+// #172: a card with a Needs Attention entry stays in its status group, marked.
+test('a card in Needs Attention is highlighted where it sits', () => {
+  mountList(data({ 'In Progress': [item({ key: 'P-1', attention: ['ci_failing'] }), item({ key: 'P-2' })] }));
+  const rows = [...host.querySelectorAll('.pr-row')];
+  expect(rows.map(r => r.classList.contains('pr-row--attention'))).toEqual([true, false]);
+  expect(rows[0]!.querySelector('.attention-dot')!.getAttribute('aria-label')).toBe('Needs attention');
 });
 
 // #171 review: "In Test" and "In-Test" slugged to the same anchor, and an

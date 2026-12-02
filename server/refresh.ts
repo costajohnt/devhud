@@ -1,14 +1,11 @@
 import { cardState } from './state.ts';
 import { linkPrsToCards, unlinked } from './link.ts';
 import { buildQueue } from './queue.ts';
-import { PR_ACK_REASONS, REASONS, isReason } from './reasons.ts';
-import { CARD_STATE_RETENTION_DAYS, autoTransitionId, prAttention, applyAcks, classifyCard, markReachedTest, isTodo, isDone, isCanceled, isBlocked, githubNewComment, jiraNewComment, statusGroups } from './classify.ts';
-import { fetchJiraCards, fetchFiledCards, doneWatermark } from './jira.ts';
+import { JIRA_ONLY_REASONS, PR_ACK_REASONS, REASONS, isReason } from './reasons.ts';
+import { CARD_STATE_RETENTION_DAYS, autoTransitionId, prAttention, applyAcks, classifyCard, markReachedTest, isTodo, isDone, isCanceled, isBlocked, isPreTest, isIgnoredAuthor, sameStatus, githubNewComment, jiraNewComment, statusAttention, statusGroups, type ClassifyResult } from './classify.ts';
+import { fetchJiraCards, fetchFiledCards, fetchStatusChanges, doneWatermark } from './jira.ts';
 import { fetchPrs, fetchReviewRequests, enrichPr, isThrottleMessage, resetGithubStats, formatGithubStats } from './github.ts';
 import type { Card, Pr, PrRef, State, Config, Snapshot, Item, ActivityEntry, PrLogEntry, NewComment, FiledCard, FiledMeta, ReviewRequest, DoneCard, QueueEntry } from './types.ts';
-
-// Stateful reasons classify derives from the Jira card alone.
-const JIRA_ONLY_REASONS = new Set<string>(['missing_qa_instructions', 'missing_fix_version']);
 
 const DAY = 86400000;
 
@@ -139,11 +136,12 @@ export function buildSnapshot({ cards, prs, state, config, errors, degradedPrRep
 
   pruneState({ state, cards, prs, nowIso, jiraFailed: !!errors.jira, doneCards: board.doneCards, degraded, reviewRequests, degradedRequestRepos, queue: unstamped, items });
 
+  const needsAttention = buildQueue(groups, statuses, requests, unlinkedPrs, state.queueSeen, state.autoTransitioned);
   return {
     updatedAt: new Date().toISOString(),
     dataAsOf,
     errors: { jira: errors.jira ?? null, github: errors.github ?? null },
-    groups, queue: buildQueue(groups, statuses, requests, unlinkedPrs, state.queueSeen, state.autoTransitioned), reviewRequests: requests,
+    groups, needsAttention, queue: needsAttention, reviewRequests: requests,
     unlinkedPrs,
     // Done page and counter both come from the lifetime ledger, so they agree
     // by construction. Deriving the count from a single refresh made it shrink
@@ -171,12 +169,12 @@ function classifyCards({ cards, linked, state, config, degraded }: {
   const usernames = config.github.usernames;
   const ignoreAuthors = config.ignoreAuthors ?? [];
   const items: Item[] = [];
-  const toItem = (card: Card, pr: Pr | null, attention: string[], newComments: NewComment[]): Item => {
+  const toItem = (card: Card, pr: Pr | null, { attention, events, flags, newComments }: ClassifyResult): Item => {
     const lastTs = [card.updatedAt, pr?.updatedAt].filter((x): x is string => Boolean(x)).sort().pop();
     return {
       key: card.key, summary: card.summary, jiraStatus: card.status, jiraUrl: card.url,
       fixVersions: card.fixVersions ?? [],
-      attention, newComments, comments: itemComments(card, pr), pr: prView(pr),
+      attention, events, flags, newComments, comments: itemComments(card, pr), pr: prView(pr),
       createdAt: card.createdAt, updatedAt: card.updatedAt,
       daysSinceActivity: lastTs ? Math.max(0, Math.floor((Date.now() - Date.parse(lastTs)) / DAY)) : null,
     };
@@ -194,41 +192,29 @@ function classifyCards({ cards, linked, state, config, degraded }: {
   const ownPrs = state.ownPrs!;
   const later = (a: string | null | undefined, b: string | null | undefined): string | null =>
     !a ? b ?? null : !b ? a : Date.parse(b) > Date.parse(a) ? b : a;
-  // PRs linked by a card classifyCard sees this refresh. An unclassified
-  // card must not clear the acks of a PR a classified card still links.
-  const onBoardRefs = new Set<string>();
-  for (const card of cards) {
-    const pr = linked.get(card.key);
-    if (pr && !(isCanceled(card, statuses) || isBlocked(card, statuses) || isDone(card, statuses))) onBoardRefs.add(`${pr.repo}#${pr.number}`);
-  }
 
+  // Acks are kept while a card is off the board (Done, Blocked, To Do with
+  // no PR): they are scoped to an event, so a card that comes back raises
+  // whatever is newer than what was acked, and nothing older.
   for (const card of cards) {
     // Canceled work is neither active nor complete — drop it from the board,
     // the Done page, and all counts.
-    // Unclassified routes (canceled/todo/blocked/done) never reach classifyCard, so its
-    // ack-pruning can't run for them; forget acks here so a card that later
-    // returns to classification (e.g. QA rejects a Done card back to In Progress)
-    // re-triggers on a still-true reason instead of staying muted forever.
-    // The test must match the routing below exactly: a To Do card with a
-    // linked PR is classified, and wiping its acks here un-acked it on
-    // every refresh. The PR's own ack copy (ownPrs) is cleared too, or the
-    // sync below merges the old acks back when the card returns.
     const pr = linked.get(card.key) ?? null;
-    if (isCanceled(card, statuses) || (isTodo(card, statuses) && !pr) || isBlocked(card, statuses) || isDone(card, statuses)) {
-      const cs = state.cards[card.key];
-      if (cs?.ackedReasons) cs.ackedReasons = null;
-      const ref = pr ? `${pr.repo}#${pr.number}` : null;
-      const own = ref && !onBoardRefs.has(ref) ? ownPrs[ref] : undefined;
-      if (own?.ackedReasons) own.ackedReasons = null;
-    }
     if (!isDone(card, statuses)) notDone.add(card.key);
     if (isCanceled(card, statuses)) continue;
     // Blocked and not-started (To Do, no PR) cards sit in their status group
-    // without attention reasons: they raised none before #171 and the queue
-    // must not change with the board. Unlike To Do, a linked PR does not make
-    // a Blocked card classified: Jira saying blocked is the lifecycle
-    // statement.
-    if (isBlocked(card, statuses) || (isTodo(card, statuses) && !pr)) { items.push(toItem(card, pr, [], [])); continue; }
+    // and raise only a status change by someone else: their PR and comments
+    // raised nothing before #171 and still don't. Unlike To Do, a linked PR
+    // does not make a Blocked card classified: Jira saying blocked is the
+    // lifecycle statement.
+    if (isBlocked(card, statuses) || (isTodo(card, statuses) && !pr)) {
+      const cs = cardState(state, card.key);
+      const st = statusAttention(cs);
+      const { visible, acks } = applyAcks(st.attention, st.events, cs.acks, false);
+      cs.acks = acks;
+      items.push(toItem(card, pr, { attention: visible, events: Object.fromEntries(visible.map(r => [r, st.events[r]!])), flags: [], newComments: [] }));
+      continue;
+    }
     // lastSeenAt is stamped for every fetched card in pruneState.
     const cs = cardState(state, card.key);
 
@@ -263,18 +249,19 @@ function classifyCards({ cards, linked, state, config, degraded }: {
     const own = prRef ? ownPrs[prRef] : undefined;
     if (own) {
       cs.lastSeenPr = later(cs.lastSeenPr, own.lastSeenPr);
-      const merged = [...new Set([...(cs.ackedReasons ?? []), ...(own.ackedReasons ?? [])])];
-      cs.ackedReasons = merged.length ? merged : null;
+      // The card's own ack wins over the PR's copy of the same reason.
+      const merged = { ...own.acks, ...cs.acks };
+      cs.acks = Object.keys(merged).length ? merged : null;
     }
     const prDegraded = degraded === 'all'
       || (degraded !== null && (pr ? degraded.has(pr.repo) : degraded.size > 0));
     const autoTransition = pr && config.autoTransitionMerged ? state.autoTransitioned?.[autoTransitionId(card.key, pr)] : undefined;
-    const { attention, newComments } = classifyCard({ card, pr, cs, statuses, username, usernames, ignoreAuthors, prDegraded, postedCommentIds: state.postedCommentIds ?? [], autoTransition });
+    const result = classifyCard({ card, pr, cs, statuses, username, usernames, ignoreAuthors, prDegraded, postedCommentIds: state.postedCommentIds ?? [], autoTransition });
     if (prRef && pr?.state === 'open') {
-      const acks = (cs.ackedReasons ?? []).filter(r => PR_ACK_REASONS.includes(r));
-      ownPrs[prRef] = { lastSeenPr: cs.lastSeenPr, ackedReasons: acks.length ? acks : null };
+      const acks = Object.entries(cs.acks ?? {}).filter(([r]) => PR_ACK_REASONS.includes(r));
+      ownPrs[prRef] = { lastSeenPr: cs.lastSeenPr, acks: acks.length ? Object.fromEntries(acks) : null };
     }
-    items.push(toItem(card, pr, attention, newComments));
+    items.push(toItem(card, pr, result));
   }
   return { items, doneCards, newlyDone, notDone };
 }
@@ -344,11 +331,11 @@ function buildUnlinkedPrs({ prs, linked, state, config, degraded, initialSeen }:
     const ref = `${p.repo}#${p.number}`;
     const ps = (ownPrs[ref] ??= { lastSeenPr: initialSeen });
     const raw = prAttention(p, ps.lastSeenPr, selfNames, ignoreAuthors);
-    const { visible, acked } = applyAcks(raw.attention, ps.ackedReasons, degraded === 'all' || !!degraded?.has(p.repo));
-    ps.ackedReasons = acked;
+    const { visible, acks } = applyAcks(raw.attention, raw.events, ps.acks, degraded === 'all' || !!degraded?.has(p.repo));
+    ps.acks = acks;
     return {
       repo: p.repo, number: p.number, url: p.url, title: p.title, state: p.state,
-      attention: visible, newComments: visible.includes('new_pr_comments') ? raw.newComments.sort((a, b) => (b.createdAt ?? '').localeCompare(a.createdAt ?? '')) : [],
+      attention: visible, events: Object.fromEntries(visible.map(r => [r, raw.events[r]!])), newComments: visible.includes('new_pr_comments') ? raw.newComments.sort((a, b) => (b.createdAt ?? '').localeCompare(a.createdAt ?? '')) : [],
       pr: prView(p)!, updatedAt: p.updatedAt,
     };
   });
@@ -436,7 +423,7 @@ function pruneState({ state, cards, prs, nowIso, jiraFailed, doneCards, degraded
       const key = id.slice(0, id.lastIndexOf(':'));
       const reason = id.slice(id.lastIndexOf(':') + 1);
       if (degraded?.size) {
-        if (key.includes('#') ? degraded.has(key.slice(0, key.lastIndexOf('#'))) : fetchedKeys.has(key) && !JIRA_ONLY_REASONS.has(reason)
+        if (key.includes('#') ? degraded.has(key.slice(0, key.lastIndexOf('#'))) : fetchedKeys.has(key) && !JIRA_ONLY_REASONS.includes(reason)
           && (boardPr.get(key) ? degraded.has(boardPr.get(key)!) : true)) continue;
       }
       delete state.queueSeen![id];
@@ -451,6 +438,12 @@ function pruneState({ state, cards, prs, nowIso, jiraFailed, doneCards, degraded
 // modest clock skew between GitHub and this host; a larger skew is why the
 // caller also records enrichConfirmed rather than trusting this test alone.
 const UNCONFIRMED_ENRICHMENT_MS = 2_000;
+
+// The enrichment-derived review fields, from a last-known row.
+function copyReview(p: Pr, last: Pr): void {
+  p.reviewState = last.reviewState;
+  if (last.reviewedAt) { p.reviewedAt = last.reviewedAt; p.reviewedBy = last.reviewedBy ?? ''; }
+}
 
 function enrichmentUnconfirmed(last: Pr): boolean {
   if (last.enrichConfirmed) return false;
@@ -584,6 +577,7 @@ async function runRefresh({ config, state, quiet }: { config: Config; state: Sta
   const prevAsOf = state.snapshot?.dataAsOf ?? state.snapshot?.updatedAt ?? null;
   const fellBack = Boolean(errors.jira || errors.github);
   const dataAsOf = fellBack && prevAsOf && Date.parse(prevAsOf) < Date.parse(fetchStart) ? prevAsOf : fetchStart;
+  if (jiraOk) await detectStatusChanges(config, state, cards);
   const payload = buildSnapshot({ cards, prs: gh.prs, linked: gh.linked, state, config, errors, degradedPrRepos: gh.degraded, filed: filed.cards, reviewRequests: rr.requests, degradedRequestRepos: rr.degraded, dataAsOf });
   state.snapshot = payload;
   state.lastRefreshAt = payload.updatedAt;
@@ -600,6 +594,56 @@ async function runRefresh({ config, state, quiet }: { config: Config; state: Sta
     console.log(`refresh: github ${formatGithubStats()}, ${gh.reused} PRs reused unchanged`);
   }
   return payload;
+}
+
+// Jira status changes made by someone else (#173). Each fetched card's status
+// is compared with what the last answered Jira fetch saw (CardState.
+// seenStatus), and only a card whose status moved has its changelog read,
+// to learn who moved it. Called only when this refresh's Jira fetch
+// answered: lastCards would compare stale with stale. A changelog that
+// can't be read raises nothing and leaves seenStatus alone, so the next
+// refresh tries again. The latest move decides: by the user, Jira
+// automation, an ignoreAuthors name or devhud's own auto-transition clears
+// the card's status event; by anyone else it becomes the event, a QA
+// rejection when the card went from In Test (or Done) back to a pre-test
+// or To Do status. A card seen for the first time (new, or every card on
+// upgrade) is recorded, not raised. ponytail: a card that leaves and
+// returns to the same status between two refreshes is not seen; reading
+// every card's changelog each refresh would be the fix.
+export async function detectStatusChanges(config: Config, state: State, cards: Card[], read = fetchStatusChanges): Promise<void> {
+  const { statuses, accountId } = config.jira;
+  const norm = (s: string) => s.trim().toLowerCase();
+  for (const card of cards) {
+    const cs = cardState(state, card.key);
+    const seen = cs.seenStatus;
+    const now = { status: card.status, statusCategory: card.statusCategory };
+    if (seen && norm(seen.status) === norm(card.status)) continue;
+    if (!seen) { cs.seenStatus = now; continue; }
+    let changes;
+    try {
+      changes = await read(config.jira, card.key);
+    } catch (e) {
+      console.warn(`devhud: changelog of ${card.key} unreadable (${(e as Error).message}); retrying next refresh`);
+      continue;
+    }
+    cs.seenStatus = now;
+    const last = changes.at(-1);
+    // Auto-transition POSTs with the configured Jira credentials, normally
+    // the user's own account; the ledger covers a token of another account.
+    const byDevhud = !!last && Object.entries(state.autoTransitioned ?? {}).some(([id, r]) =>
+      id.startsWith(`${card.key}@`) && r.from !== undefined && Math.abs(Date.parse(r.at) - Date.parse(last.at)) < 10 * 60_000);
+    // A newest move that doesn't land on the current status (a renamed
+    // status, a changelog not yet written) has no known actor: no raise.
+    if (!last || !sameStatus(last.to, card.status) || last.authorId === accountId || last.automation || isIgnoredAuthor(last.author, config.ignoreAuthors ?? []) || byDevhud) {
+      cs.statusEvent = null;
+      continue;
+    }
+    const tested = sameStatus(seen.status, statuses.inTest) || isDone(seen, statuses);
+    cs.statusEvent = {
+      id: last.id, at: last.at, actor: last.author || null, from: seen.status, to: card.status,
+      qaRejected: tested && (isPreTest(card, statuses) || isTodo(card, statuses)),
+    };
+  }
 }
 
 // The filed list is a second Jira query with its own failure: it must not
@@ -650,7 +694,7 @@ async function readPrs(config: Config, state: State, cards: Card[]): Promise<{
     }
     const linked = linkPrsToCards(cards, prs);
     // Open card-less PRs are enriched too: their comments and reviews feed
-    // the TODO queue. Closed/merged card-less PRs never show, so they skip it.
+    // Needs Attention. Closed/merged card-less PRs never show, so they skip it.
     const candidates = new Set([...linked.values(), ...unlinked(prs, linked).filter(u => u.state === 'open')]);
     const enriched = await enrichChanged([...candidates], previous, config);
     errors.push(...enriched.errors);
@@ -697,7 +741,7 @@ async function enrichChanged(candidates: Pr[], previous: Map<string, Pr>, config
     p.enrichConfirmed = true;
     if (enrichmentUnconfirmed(last)) { toEnrich.push(p); continue; }
     p.comments = last.comments;
-    if (p.reviewState !== 'review_required') p.reviewState = last.reviewState;
+    if (p.reviewState !== 'review_required') copyReview(p, last);
     p.enriched = true;
     p.enrichedAt = last.enrichedAt;
     reused++;
@@ -737,7 +781,7 @@ async function enrichChanged(candidates: Pr[], previous: Map<string, Pr>, config
     const fallback = previous.get(`${pr.repo}#${pr.number}`);
     if (!fallback) return;
     pr.comments = fallback.comments;
-    if (pr.reviewState !== 'review_required') pr.reviewState = fallback.reviewState;
+    if (pr.reviewState !== 'review_required') copyReview(pr, fallback);
     if (fallback.enriched) pr.enriched = true; else delete pr.enriched;
     if (fallback.enrichedAt) pr.enrichedAt = fallback.enrichedAt; else delete pr.enrichedAt;
   });

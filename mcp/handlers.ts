@@ -71,10 +71,20 @@ export async function ackCard(ctx: Ctx & { key: string; reason?: string }): Prom
   return await opAction(ctx, { type: 'ack', key: ctx.key, reason: ctx.reason });
 }
 
-export async function todoList(ctx: Ctx): Promise<{ queue: QueueEntry[]; updatedAt: string | null; _note: string } | ErrorShape> {
+export async function needsAttention(ctx: Ctx): Promise<{ needsAttention: QueueEntry[]; updatedAt: string | null; _note: string } | ErrorShape> {
   const snap = await opSnapshot(ctx);
   if ('error' in snap) return snap;
-  return { queue: snap.queue ?? [], updatedAt: snap.updatedAt, _note: UNTRUSTED_TEXT_NOTE };
+  // `queue`: a pre-#172 server still running through an upgrade.
+  return { needsAttention: snap.needsAttention ?? snap.queue ?? [], updatedAt: snap.updatedAt, _note: UNTRUSTED_TEXT_NOTE };
+}
+
+// Deprecated `todo_list` tool (the pre-#172 name, kept for one release):
+// same data in its old `queue` shape.
+export async function todoList(ctx: Ctx): Promise<{ queue: QueueEntry[]; updatedAt: string | null; _note: string } | ErrorShape> {
+  const r = await needsAttention(ctx);
+  if ('error' in r) return r;
+  const { needsAttention: queue, ...rest } = r;
+  return { queue, ...rest };
 }
 
 export async function transitionCard(ctx: Ctx & { key: string; status: string }): Promise<WriteResult> {

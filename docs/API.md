@@ -60,7 +60,7 @@ No request body. Response is the full payload described in Payload Shape.
 
 ## POST /api/action
 
-Acknowledges one card, or one TODO entry on it. Body is JSON:
+Acknowledges one card, or one Needs Attention entry on it. Body is JSON:
 
 ```json
 { "type": "ack", "key": "PROJ-123" }
@@ -75,11 +75,11 @@ Acknowledges a card's attention flags:
 - Clears `item.attention` and `item.newComments` on the in-memory snapshot. The card stays in its status group: grouping is the Jira status alone.
 - Resets the "seen" horizon (`cardState.lastSeenPr` and `lastSeenJira`) to the *data horizon*, not wall-clock time: the last snapshot's `dataAsOf`, the time its data was read (taken before the first fetch, and held at an earlier read when a source fell back to cached data). Not `updatedAt`, which is stamped after every fetch finishes: a comment that landed during the refresh would sit before it, be missing from the snapshot, and be silently treated as seen. Snapshots persisted before `dataAsOf` existed fall back to `updatedAt`.
 
-With an optional `reason` (one of the queue reasons below), the ack dismisses just that one TODO entry: `{ "type": "ack", "key": "PROJ-123", "reason": "new_pr_comments" }`. `new_pr_comments` advances only `lastSeenPr`, `new_jira_comments` only `lastSeenJira`, and any other reason is added to `cardState.ackedReasons` (muted while it stays continuously true). The card's other attention reasons and its other source's comments are untouched. An unknown reason is a `400`.
+With an optional `reason` (one of the reasons below), the ack dismisses just that one Needs Attention entry: `{ "type": "ack", "key": "PROJ-123", "reason": "new_pr_comments" }`. `new_pr_comments` advances only `lastSeenPr`, `new_jira_comments` only `lastSeenJira`, and any other reason is recorded in `cardState.acks` against the event behind it (`item.events[reason].id`): hidden while that event is current, raised again by a newer one (another failing push, a new review, another status change). A whole-card ack does the same for every visible reason. The card's other attention reasons and its other source's comments are untouched. An unknown reason is a `400`.
 
-`reason: "review_requested"` takes a PR ref instead of a Jira key (`{ "type": "ack", "key": "acme/api#12", "reason": "review_requested" }`, `400` if it is not `owner/repo#n`). It records `state.prs[key].dismissedAt` = the PR's `updatedAt`, and the request stays off the queue until the PR's `updatedAt` moves past that (a push, comment or re-request). Dismissals are pruned to the PRs still requesting review on each clean fetch.
+`reason: "review_requested"` takes a PR ref instead of a Jira key (`{ "type": "ack", "key": "acme/api#12", "reason": "review_requested" }`, `400` if it is not `owner/repo#n`). It records `state.prs[key].dismissedAt` = the PR's `updatedAt`, and the request stays out of Needs Attention until the PR's `updatedAt` moves past that (a push, comment or re-request). Dismissals are pruned to the PRs still requesting review on each clean fetch.
 
-Every action rebuilds `queue` from the edited snapshot before it is saved and broadcast.
+Every action rebuilds `needsAttention` (and `queue`) from the edited snapshot before it is saved and broadcast.
 
 ### Required fields
 
@@ -89,7 +89,7 @@ Every action rebuilds `queue` from the edited snapshot before it is saved and br
 
 - Body is not valid JSON: `{ "error": "invalid JSON body" }`.
 - `type` is anything other than `"ack"`: `{ "error": "unknown action type" }`.
-- `reason` is not a queue reason: `{ "error": "reason must be one of ..." }`.
+- `reason` is not a Needs Attention reason: `{ "error": "reason must be one of ..." }`.
 
 An action against an unknown `key` (a card not on the board, or never seen before) does not 400. `cardState` is created lazily and the horizon fields are still written to `data/state.json`, but there's no matching snapshot item to clear, so the action is a no-op on the visible board. This is intentional: it makes acking a card that just left the board (e.g. Jira marked it Done and it moved to `doneCards` between page load and the click) harmless instead of an error.
 
@@ -152,7 +152,8 @@ The full snapshot returned by `/api/refresh` and (once populated) `/api/data`:
   dataAsOf?: string | null,        // when its data was read; the ack horizon (see type: "ack")
   errors: { jira: string | null, github: string | null },
   groups: { status: string, items: Item[] }[],  // one per Jira status, in jira.statusOrder order (see below)
-  queue: QueueEntry[],              // the ranked TODO queue, see below
+  needsAttention: QueueEntry[],     // the ranked Needs Attention list, see below
+  queue: QueueEntry[],              // DEPRECATED (#172): the same array, kept for one release; read needsAttention
   reviewRequests: ReviewRequest[],  // open PRs in your repos requesting your review (incl. dismissed ones)
   unlinkedPrs: UnlinkedPr[],
   doneCards: DoneCard[],           // lifetime ledger of cards Jira has marked Done, newest first — drives the /done page
@@ -175,8 +176,12 @@ The full snapshot returned by `/api/refresh` and (once populated) `/api/data`:
   jiraStatus: string,               // raw Jira status name
   jiraUrl: string,
   fixVersions: string[],            // Jira Fix Version names; empty array = none set (flagged in the detail view)
-  attention: string[],              // visible queue reasons, e.g. 'ci_failing', 'merged_not_in_test', 'new_pr_comments',
-                                    // 'auto_transition_blocked'; shown as a pill
+  attention: string[],              // visible Needs Attention reasons, e.g. 'ci_failing', 'qa_rejected', 'new_pr_comments';
+                                    // the card is highlighted in its group
+  events?: { [reason]: { id: string, at: string | null, actor: string | null } },
+                                    // the event behind each visible reason: id is the ack fingerprint, actor/at say
+                                    // who and when (null when unknown)
+  flags?: ('missing_qa_instructions' | 'missing_fix_version')[],  // quiet In Test hand-off pills, never an entry
   newComments: Comment[],           // comments newer than the seen horizon, from others (not self)
   comments: Comment[],              // comment history, last 10 per source, merged newest first
   pr: PrRef | null,
@@ -209,19 +214,21 @@ The full snapshot returned by `/api/refresh` and (once populated) `/api/data`:
 
 `isDraft` is `true` for a GitHub draft PR. The board's PR badge reads "Draft" for one, and a draft never raises `ready_to_merge`.
 
-### QueueEntry (TODO queue)
+### QueueEntry (Needs Attention)
 
-Built by `server/queue.ts` from every board item's `attention` list: one entry per (card, reason).
+Built by `server/queue.ts` from every board item's `attention` list: one entry per (card, reason). The type keeps its old name. The rules live in `server/reasons.ts`; docs/ARCHITECTURE.md has the conditions.
 
 ```
 {
   id: string,            // "<key>:<reason>"
   kind: 'card' | 'pr',   // 'pr': key is a PR ref "owner/repo#n" with no card (review requests)
   key: string, summary: string,
-  reason: 'ci_failing' | 'changes_requested' | 'review_requested' | 'new_pr_comments' | 'new_jira_comments'
-        | 'merged_not_in_test' | 'ready_to_merge' | 'missing_qa_instructions' | 'missing_fix_version'
-        | 'merged_multi_pr' | 'auto_transition_blocked' | 'auto_transitioned',
-  priority: 1 | 2 | 3,   // 1 broken or blocking someone, 2 waiting on a reply, 3 housekeeping
+  reason: 'changes_requested' | 'qa_rejected' | 'ci_failing' | 'review_requested' | 'new_pr_comments'
+        | 'new_jira_comments' | 'ready_to_merge' | 'status_changed' | 'auto_transition_blocked'
+        | 'merged_multi_pr' | 'merged_not_in_test' | 'auto_transitioned',
+  priority: number,      // rank 1-7: 1 changes requested / QA rejected, 2 CI failing, 3 comments and review
+                         // requests, 4 ready to merge, 5 status changed by someone else, 6 auto-transition
+                         // decisions, 7 FYI
   title: string,         // e.g. "2 new PR comments from amy, bob"
   detail: string | null, // the failing checks, or the newest unread comment
   url: string,           // the PR or the Jira card to act on
@@ -229,7 +236,7 @@ Built by `server/queue.ts` from every board item's `attention` list: one entry p
 }
 ```
 
-Sorted by priority, then `at` ascending (longest waiting first, missing timestamps last), then reason order (the order of the union above), then key. `new_jira_comments` is priority 1 on a card in the In Test status, otherwise 2.
+Sorted by priority, then `at` ascending (longest waiting first, missing timestamps last), then reason order (the order of the union above), then key. Before #173 priority was 1 to 3 and `missing_qa_instructions`/`missing_fix_version` were entries; they are now `item.flags`.
 
 ### ReviewRequest
 
@@ -239,10 +246,10 @@ Sorted by priority, then `at` ascending (longest waiting first, missing timestam
 
 ```
 { repo: string, number: number, url: string, title: string, state: string,
-  attention?: string[], newComments?: NewComment[], pr?: PrRef, updatedAt?: string | null }
+  attention?: string[], events?: Item['events'], newComments?: NewComment[], pr?: PrRef, updatedAt?: string | null }
 ```
 
-`attention`/`newComments` are the PR's own reasons (`ci_failing`, `changes_requested`, `new_pr_comments`, `ready_to_merge`, computed by the same `prAttention` cards use) after acks; they feed the queue as `kind: "pr"` entries keyed `owner/repo#n`. Open card-less PRs are enriched (comments, reviews) like linked ones, with the same unchanged-`updatedAt` reuse. Their seen horizon and acked reasons live in `state.ownPrs`; ack one with the PR ref and the reason, same semantics as a card. Optional because older snapshots lack them.
+`attention`/`newComments` are the PR's own reasons (`ci_failing`, `changes_requested`, `new_pr_comments`, `ready_to_merge`, computed by the same `prAttention` cards use) after acks, with `events` as on an Item; they feed Needs Attention as `kind: "pr"` entries keyed `owner/repo#n`. Open card-less PRs are enriched (comments, reviews) like linked ones, with the same unchanged-`updatedAt` reuse. Their seen horizon and acks live in `state.ownPrs`; ack one with the PR ref and the reason, same semantics as a card. Optional because older snapshots lack them.
 
 Open PRs that couldn't be matched to any tracked Jira card by branch name, PR title, PR body (containing a `/browse/KEY` link), or card description (containing the PR URL). Only `state === 'open'` unlinked PRs are surfaced; unlinked merged/closed PRs are silently dropped from this list (they still land in `prLog`).
 
@@ -340,7 +347,7 @@ The server binds `127.0.0.1:<port>` (loopback only, not reachable from other hos
 
 ## CLI
 
-`server/cli.ts` exposes `init`/`todo`/`status`/`refresh`/`ack`/`transition`/`comment`/`pr-comment`/`serve`/`open` over this same API surface without a browser. Its core design is dual transport: if `data/server.pid` names a live process and this port, it probes `GET /api/probe` on `127.0.0.1:<port>` with a ~500ms timeout and checks the proof against `data/api-token`; if that succeeds it drives every command through the HTTP endpoints documented above (so a running server's live in-memory state is the one read/mutated); if nothing answers, it operates directly on `data/state.json` via the same `loadState`/`saveState`/`refresh`/`applyAction` modules the server itself uses, so behavior is identical either way — that branch is chosen once per command in `server/ops.ts`, which both the CLI and the MCP server consume, and `ack` semantics in particular come from a single shared `applyAction` function (`server/actions.ts`) that both the HTTP handler and the CLI call, so the two transports can never drift. Which transport was used is always printed to stderr in human-readable mode. See the README's CLI section for usage examples.
+`server/cli.ts` exposes `init`/`attention`/`status`/`refresh`/`ack`/`transition`/`comment`/`pr-comment`/`serve`/`open` over this same API surface without a browser. Its core design is dual transport: if `data/server.pid` names a live process and this port, it probes `GET /api/probe` on `127.0.0.1:<port>` with a ~500ms timeout and checks the proof against `data/api-token`; if that succeeds it drives every command through the HTTP endpoints documented above (so a running server's live in-memory state is the one read/mutated); if nothing answers, it operates directly on `data/state.json` via the same `loadState`/`saveState`/`refresh`/`applyAction` modules the server itself uses, so behavior is identical either way — that branch is chosen once per command in `server/ops.ts`, which both the CLI and the MCP server consume, and `ack` semantics in particular come from a single shared `applyAction` function (`server/actions.ts`) that both the HTTP handler and the CLI call, so the two transports can never drift. Which transport was used is always printed to stderr in human-readable mode. `devhud todo` is a deprecated alias of `devhud attention` (it prints a one-line note on stderr), as the `todo_list` MCP tool is of `needs_attention`. See the README's CLI section for usage examples.
 
 ## Demo mode
 

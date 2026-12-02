@@ -405,7 +405,7 @@ const liveStatus = (status = 'In Progress', statusCategory: Card['statusCategory
 
 // Build a minimal State with one In Progress card with merged_not_in_test
 // in its attention list.
-function stateWithMergedCard(key: string, ackedReasons?: string[]): State {
+function stateWithMergedCard(key: string, acks?: Record<string, string>): State {
   const state = emptyState();
   const snap = emptySnapshot();
   const item: Item = {
@@ -424,8 +424,8 @@ function stateWithMergedCard(key: string, ackedReasons?: string[]): State {
   };
   snap.groups.push({ status: 'In Progress', items: [item] });
   state.snapshot = snap;
-  if (ackedReasons) {
-    state.cards[key] = { lastSeenPr: null, lastSeenJira: null, ackedReasons };
+  if (acks) {
+    state.cards[key] = { lastSeenPr: null, lastSeenJira: null, acks };
   }
   return state;
 }
@@ -458,7 +458,7 @@ test('autoTransitionMergedCards: demo mode skips all transitions', async () => {
 });
 
 test('autoTransitionMergedCards: card acked for merged_not_in_test is skipped', async () => {
-  const state = stateWithMergedCard('PROJ-1', ['merged_not_in_test']);
+  const state = stateWithMergedCard('PROJ-1', { merged_not_in_test: 'o/r#1' });
   const transitionCardFn = vi.fn();
   const result = await autoTransitionMergedCards({ state, loadConfigFn: () => baseAutoConfig, transitionCardFn });
   expect(transitionCardFn).not.toHaveBeenCalled();
@@ -822,11 +822,11 @@ test('getIssueStatus reads the newest changelog page for status changes', async 
     const u = String(url); urls.push(u);
     const body = !u.includes('/changelog') ? { fields: { status: { name: 'In Progress', statusCategory: { key: 'indeterminate' } } } }
       : u.includes('startAt=0') ? { total: 130, values: [] }
-      : { total: 130, values: [{ created: '2026-07-02T09:00:00.000+0000', items: [{ field: 'assignee', toString: 'x' }, { field: 'status', toString: 'In Test' }] }] };
+      : { total: 130, values: [{ id: '55', created: '2026-07-02T09:00:00.000+0000', author: { accountId: 'u1', displayName: 'Una', accountType: 'atlassian' }, items: [{ field: 'assignee', toString: 'x' }, { field: 'status', toString: 'In Test' }] }] };
     return Promise.resolve({ ok: true, json: () => Promise.resolve(body) });
   }));
   const live = await getIssueStatus(cfg, 'PROJ-1');
-  expect(live.statusChanges).toEqual([{ to: 'In Test', at: '2026-07-02T09:00:00.000+0000' }]);
+  expect(live.statusChanges).toEqual([{ id: '55', to: 'In Test', at: '2026-07-02T09:00:00.000+0000', authorId: 'u1', author: 'Una', automation: false }]);
   expect(urls.some(u => u.includes('/changelog?startAt=30&maxResults=100'))).toBe(true);
 });
 
@@ -1103,7 +1103,7 @@ test('auto transition outcomes reach the board: blocked and multi-PR while unmov
   expect(state.snapshot!.queue.filter(e => e.key === 'PROJ-1')).toEqual([]);
   expect(queue(state, 'In Test')).toEqual([]);
   // Gone once the card leaves In Test.
-  state.cards['PROJ-1']!.ackedReasons = null;
+  state.cards['PROJ-1']!.acks = null;
   expect(queue(state, 'In Progress').map(e => e[0])).not.toContain('auto_transitioned');
 });
 
@@ -1164,14 +1164,14 @@ test('review item 2: acks on merged_multi_pr / auto_transition_blocked hold for 
   const multi = (number: number): AutoTransitionRecord => ({ at: `T${number}`, ok: false, error: 'labelled multi-pr', multiPr: true, retryKey: `k${number}` });
   const card = kCard({ labels: ['multi-pr'] });
   expect(classify(card, kPr(), cs, multi(1))).toContain('merged_multi_pr');
-  cs.ackedReasons = ['merged_multi_pr'];
+  cs.acks = { merged_multi_pr: '' };
   expect(classify(card, kPr(), cs, { ...multi(1), at: 'T9' })).not.toContain('merged_multi_pr'); // same event, still muted
   expect(classify(card, kPr({ number: 2, mergedAt: '2026-07-05T00:00:00Z' }), cs, multi(2))).toContain('merged_multi_pr');
   // A retry that fails differently re-raises; failing the same way does not.
   const cs2 = kCs();
   const blocked = (error: string): AutoTransitionRecord => ({ at: 'T', ok: false, error, retryKey: 'k' });
   expect(classify(kCard(), kPr(), cs2, blocked('no fix version'))).toContain('auto_transition_blocked');
-  cs2.ackedReasons = ['auto_transition_blocked', 'merged_not_in_test'];
+  cs2.acks = { auto_transition_blocked: '', merged_not_in_test: '' };
   expect(classify(kCard(), kPr(), cs2, blocked('no fix version'))).not.toContain('auto_transition_blocked');
   const again = classify(kCard(), kPr(), cs2, blocked('could not set QA instructions: Jira 500'));
   expect(again).toContain('auto_transition_blocked');
@@ -1183,7 +1183,7 @@ test('review item 3: the auto_transitioned FYI does not come back after a QA bou
   const rec: AutoTransitionRecord = { at: '2026-07-08T01:00:00Z', ok: true, from: 'In Progress', to: 'In Test', pr: 'o/r#1' };
   const cs = kCs();
   expect(classify(kCard({ status: 'In Test' }), kPr(), cs, rec)).toContain('auto_transitioned');
-  cs.ackedReasons = ['auto_transitioned'];
+  cs.acks = { auto_transitioned: '' };
   expect(classify(kCard({ status: 'In Test' }), kPr(), cs, rec)).not.toContain('auto_transitioned');
   classify(kCard({ status: 'In Progress' }), kPr(), cs, rec);
   expect(classify(kCard({ status: 'In Test' }), kPr(), cs, rec)).not.toContain('auto_transitioned');
@@ -1322,7 +1322,7 @@ test('review r2 item 6: an ack survives a retry that fails the same way with a d
   const cs = kCs();
   const rec = (error: string): AutoTransitionRecord => ({ at: 'T', ok: false, error, retryKey: 'k', writeFailed: true });
   expect(classify(kCard(), kPr(), cs, rec('could not set QA instructions: Jira 500: {"traceId":"a1"}'))).toContain('auto_transition_blocked');
-  cs.ackedReasons = ['auto_transition_blocked'];
+  cs.acks = { auto_transition_blocked: '' };
   expect(classify(kCard(), kPr(), cs, rec('could not set QA instructions: Jira 500: {"traceId":"b2"}'))).not.toContain('auto_transition_blocked');
   expect(classify(kCard(), kPr(), cs, rec('could not set fix version 1.2: Jira 400: no such version'))).toContain('auto_transition_blocked');
 });

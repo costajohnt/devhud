@@ -60,6 +60,10 @@ test('mapIssue flattens ADF description and comments', () => {
   expect(c.comments[0]).toMatchObject({ authorId: 'other', author: 'Sam', body: 'looks off' });
   expect(c.comments[0].createdAt).toMatch(/^2026-07-02T01:00:00/);
   expect(c.myAccountId).toBe('me');
+  expect(c.comments[0]).not.toHaveProperty('automation');
+  // A Jira app account (Automation for Jira) is tracker automation (#173).
+  const auto = mapIssue({ ...issue, fields: { ...issue.fields, comment: { comments: [{ ...issue.fields.comment.comments[0]!, author: { accountId: 'a1', displayName: 'Automation for Jira', accountType: 'app' } }] } } }, cfg);
+  expect(auto.comments[0]!.automation).toBe(true);
 });
 
 test('adfToText resolves mention and hardBreak nodes', () => {

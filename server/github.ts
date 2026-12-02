@@ -1,5 +1,6 @@
 import type { Pr, PrComment, GithubConfig, CiStatus, ReviewState, ReviewRequest } from './types.ts';
 import { qualifyRepo } from './config.ts';
+import { isBotLogin } from './classify.ts';
 
 // Minimal shapes for the slices of the GitHub responses this file actually
 // reads — not full API types, just what's used below. PR discovery is one
@@ -18,7 +19,7 @@ interface GqlPr {
   mergedAt?: string | null;
   closedAt?: string | null;
   reviewRequests?: { totalCount?: number | null } | null;
-  commits?: { nodes?: ({ commit?: { statusCheckRollup?: GqlRollup | null } | null } | null)[] | null } | null;
+  commits?: { nodes?: ({ commit?: { oid?: string | null; statusCheckRollup?: GqlRollup | null } | null } | null)[] | null } | null;
   // Tip of the base branch; null once that branch is deleted.
   baseRef?: { target?: { statusCheckRollup?: GqlRollup | null } | null } | null;
 }
@@ -30,7 +31,7 @@ interface GqlRollup { state?: string | null; contexts?: { nodes?: (GqlCheck | nu
 
 interface RawReview {
   state: string;
-  user?: { login?: string };
+  user?: { login?: string; type?: string };
   submitted_at?: string;
   body?: string;
 }
@@ -131,7 +132,8 @@ export function newCiFailures(head: GqlRollup | null | undefined, base: GqlRollu
 
 export function mapPr(node: GqlPr, repo: string): Pr {
   const state: Pr['state'] = node.state === 'MERGED' ? 'merged' : node.state === 'OPEN' ? 'open' : 'closed';
-  const headRollup = node.commits?.nodes?.[0]?.commit?.statusCheckRollup;
+  const head = node.commits?.nodes?.[0]?.commit;
+  const headRollup = head?.statusCheckRollup;
   const rollup = headRollup?.state;
   const ciStatus = state === 'open' ? ciFromRollup(rollup) : 'unknown';
   const verdict = ciStatus === 'failing' ? ciBaseVerdict(headRollup, node.baseRef?.target?.statusCheckRollup) : null;
@@ -155,24 +157,41 @@ export function mapPr(node: GqlPr, repo: string): Pr {
     // Pending review requests are visible at discovery; approvals and change
     // requests need the reviews list, which enrichPr fetches for linked PRs.
     reviewState: (node.reviewRequests?.totalCount ?? 0) > 0 ? 'review_required' : 'none',
+    ...(head?.oid ? { headSha: head.oid } : {}),
     isDraft: node.isDraft ?? false,
     comments: [],
   };
 }
 
-export function reviewStateFrom(reviewRequested: boolean, reviews: RawReview[] | undefined): ReviewState {
-  if (reviewRequested) return 'review_required';
-  // latest review per reviewer wins
+// Latest approval or change request per human reviewer (isBotLogin, or user
+// type Bot, are never one: #173).
+function latestReviews(reviews: RawReview[] | undefined): RawReview[] {
   const latest = new Map<string | undefined, RawReview>();
   for (const r of reviews ?? []) {
-    if (!['APPROVED', 'CHANGES_REQUESTED'].includes(r.state)) continue;
+    if (!['APPROVED', 'CHANGES_REQUESTED'].includes(r.state) || r.user?.type === 'Bot' || isBotLogin(r.user?.login)) continue;
     const prev = latest.get(r.user?.login);
     if (!prev || (r.submitted_at ?? '') > (prev.submitted_at ?? '')) latest.set(r.user?.login, r);
   }
-  const states = [...latest.values()].map(r => r.state);
+  return [...latest.values()];
+}
+
+export function reviewStateFrom(reviewRequested: boolean, reviews: RawReview[] | undefined): ReviewState {
+  if (reviewRequested) return 'review_required';
+  const states = latestReviews(reviews).map(r => r.state);
   if (states.includes('CHANGES_REQUESTED')) return 'changes_requested';
   if (states.includes('APPROVED')) return 'approved';
   return 'none';
+}
+
+// The review that decided reviewState: the newest change request, or the
+// newest approval. Its time is the event a changes_requested or
+// ready_to_merge ack is scoped to, so a reviewer's new verdict raises again
+// and the user's own push (no new review) does not.
+export function decidingReview(state: ReviewState, reviews: RawReview[] | undefined): { reviewedAt: string; reviewedBy: string } | null {
+  const want = state === 'changes_requested' ? 'CHANGES_REQUESTED' : state === 'approved' ? 'APPROVED' : null;
+  const r = latestReviews(reviews).filter(x => x.state === want && x.submitted_at)
+    .sort((a, b) => a.submitted_at!.localeCompare(b.submitted_at!)).at(-1);
+  return r ? { reviewedAt: r.submitted_at!, reviewedBy: r.user?.login ?? '' } : null;
 }
 
 // Per-refresh request instrumentation (#72): refresh() resets this at entry
@@ -410,7 +429,7 @@ const PR_SEARCH = `query($q: String!) {
       ... on PullRequest {
         number url title body headRefName baseRefName state isDraft createdAt updatedAt mergedAt closedAt
         reviewRequests(first: 1) { totalCount }
-        commits(last: 1) { nodes { commit { statusCheckRollup { state ...Checks } } } }
+        commits(last: 1) { nodes { commit { oid statusCheckRollup { state ...Checks } } } }
         baseRef { target { ... on Commit { statusCheckRollup { state ...Checks } } } }
       }
     }
@@ -587,6 +606,10 @@ export async function enrichPr(pr: Pr, cfg: GithubConfig): Promise<Pr> {
   ].sort((a, b) => (a.createdAt ?? '').localeCompare(b.createdAt ?? ''));
   // A pending review request (seen at discovery) outranks any earlier review.
   pr.reviewState = reviewStateFrom(pr.reviewState === 'review_required', reviews);
+  const decided = decidingReview(pr.reviewState, reviews);
+  delete pr.reviewedAt;
+  delete pr.reviewedBy;
+  if (decided) Object.assign(pr, decided);
   pr.enriched = true;
   pr.enrichedAt = new Date().toISOString();
   return pr;

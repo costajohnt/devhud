@@ -15,7 +15,7 @@ import { refresh } from './refresh.ts';
 import { DEFAULT_AUTO_TRANSITION, loadConfig, qualifyRepo } from './config.ts';
 import { resolveIdentity } from './github.ts';
 import { autoTransitionId, hasQaInstructions, isPreTest, primaryStatus, sameStatus } from './classify.ts';
-import { adfToText, basicAuth, jiraFetch, statusCategory, type AdfNode } from './jira.ts';
+import { adfToText, basicAuth, fetchStatusChanges, jiraFetch, statusCategory, type AdfNode } from './jira.ts';
 import type { AutoTransitionConfig, AutoTransitionRecord, Card, Config, Item, JiraConfig, GithubConfig, Pr, State, WriteGateResult, WriteResult } from './types.ts';
 
 interface JiraTransition {
@@ -109,7 +109,7 @@ export async function getIssueStatus(cfg: JiraConfig, key: string, withChanges =
     fixVersions: (f?.fixVersions ?? []).map(v => v.name ?? '').filter(Boolean),
     labels: f?.labels ?? [],
     description: f?.description ?? null,
-    ...(withChanges ? { statusChanges: await getStatusChanges(cfg, key) } : {}),
+    ...(withChanges ? { statusChanges: await fetchStatusChanges(cfg, key) } : {}),
   };
 }
 
@@ -126,25 +126,6 @@ export function appendToAdf(doc: AdfNode | null | undefined, text: string) {
   const added = buildAdfDoc(text).content;
   const existing = doc?.content ?? [];
   return { ...(doc ?? {}), type: 'doc', version: 1, content: existing.length ? [...existing, { type: 'rule' }, ...added] : added };
-}
-
-// The issue's status transitions, from the newest changelog page (the
-// endpoint pages oldest first). Recent transitions are all the
-// auto-transition check needs: did the card go through In Test/Done after
-// the PR merged.
-async function getStatusChanges(cfg: JiraConfig, key: string): Promise<{ to: string; at: string }[]> {
-  type Page = { total?: number; values?: { created?: string; items?: { field?: string; toString?: string | null }[] }[] };
-  const page = async (startAt: number) => {
-    const url = new URL(`/rest/api/3/issue/${encodeURIComponent(key)}/changelog`, cfg.baseUrl);
-    url.searchParams.set('startAt', String(startAt));
-    url.searchParams.set('maxResults', '100');
-    return await (await jiraFetch(url, basicAuth(cfg))).json() as Page;
-  };
-  let p = await page(0);
-  if ((p.total ?? 0) > 100) p = await page((p.total ?? 0) - 100);
-  return (p.values ?? []).flatMap(h => (h.items ?? [])
-    .filter(i => i.field === 'status' && i.toString && h.created)
-    .map(i => ({ to: i.toString!, at: h.created! })));
 }
 
 // Resolves with the new comment's id when Jira's response carries one (it
@@ -599,7 +580,7 @@ export async function autoTransitionMergedCards({ state, configPath, loadConfigF
     if (!item.attention.includes('merged_not_in_test')) return false;
     // Same project scope check performWrite applies to transitions.
     if (!item.key.startsWith(`${config.jira.projectKey}-`)) return false;
-    if ((state.cards[item.key]?.ackedReasons ?? []).includes('merged_not_in_test')) return false;
+    if (Object.hasOwn(state.cards[item.key]?.acks ?? {}, 'merged_not_in_test')) return false;
     if (!item.pr || item.pr.state !== 'merged') return false;
     const rec = ledger[autoTransitionId(item.key, item.pr)];
     if (rec && !retryable(item, rec)) return false;

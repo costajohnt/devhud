@@ -18,12 +18,12 @@ function stateWithItem(overrides: Partial<Snapshot> = {}) {
   const state = emptyState();
   state.snapshot = {
     updatedAt: '2026-07-01T00:00:00Z',
-    errors: { jira: null, github: null }, queue: [], reviewRequests: [],
+    errors: { jira: null, github: null }, needsAttention: [], queue: [], reviewRequests: [],
     groups: [{
       status: 'In Progress',
       items: [{
         key: 'P-1', summary: 'S', jiraStatus: 'In Progress', jiraUrl: 'https://x/browse/P-1',
-        attention: ['ci_failing'], newComments: [{ source: 'github', author: 'a', body: 'b', createdAt: null }],
+        attention: ['ci_failing'], events: { ci_failing: { id: 'sha1', at: null, actor: null } }, newComments: [{ source: 'github', author: 'a', body: 'b', createdAt: null }],
         comments: [], pr: null, createdAt: '2026-07-01T00:00:00Z', updatedAt: '2026-07-01T00:00:00Z', daysSinceActivity: 0,
       }],
     }],
@@ -56,7 +56,9 @@ test('a per-reason ack clears only that reason and keeps the card where it is', 
   expect(result).toEqual({ ok: true, jiraStatus: 'In Progress' });
   expect(p1(state).attention).toEqual(['merged_not_in_test']);
   expect(p1(state).newComments).toEqual([]);
-  expect(state.snapshot!.queue.map(e => e.id)).toEqual(['P-1:merged_not_in_test']);
+  expect(state.snapshot!.needsAttention.map(e => e.id)).toEqual(['P-1:merged_not_in_test']);
+  // The deprecated alias carries the same list for one release.
+  expect(state.snapshot!.queue).toBe(state.snapshot!.needsAttention);
 });
 
 // Manual pins went with the bucket board (#171).
@@ -108,24 +110,25 @@ test('applyAction rejects a falsy or non-string key before touching state (cover
   expect(Object.keys(state.cards)).toEqual([]);
 });
 
-test('ack records state-based reasons so the next refresh keeps them muted', () => {
+test('ack records each state reason with the event it was shown for', () => {
   const state = stateWithItem();
   applyAction({ state, config, type: 'ack', key: 'P-1' });
-  expect(cardState(state, 'P-1').ackedReasons).toEqual(['ci_failing']);
+  expect(cardState(state, 'P-1').acks).toEqual({ ci_failing: 'sha1' });
 });
 
-test('ack unions with prior acked reasons instead of overwriting them', () => {
+test('ack merges into prior acks instead of overwriting them; no event id records empty', () => {
   const state = stateWithItem();
-  cardState(state, 'P-1').ackedReasons = ['merged_not_in_test'];
+  cardState(state, 'P-1').acks = { merged_not_in_test: 'o/r#1' };
+  p1(state).attention = ['ci_failing', 'ready_to_merge'];
   applyAction({ state, config, type: 'ack', key: 'P-1' });
-  expect(cardState(state, 'P-1').ackedReasons!.sort()).toEqual(['ci_failing', 'merged_not_in_test']);
+  expect(cardState(state, 'P-1').acks).toEqual({ merged_not_in_test: 'o/r#1', ci_failing: 'sha1', ready_to_merge: '' });
 });
 
-test('ack with only comment-based attention leaves ackedReasons null', () => {
+test('ack with only comment-based attention records no acks', () => {
   const state = stateWithItem();
   p1(state).attention = ['new_pr_comments'];
   applyAction({ state, config, type: 'ack', key: 'P-1' });
-  expect(cardState(state, 'P-1').ackedReasons).toBeNull();
+  expect(cardState(state, 'P-1').acks).toBeNull();
 });
 
 test('applyAction validates type, key format and reason before creating any state entry (L4)', () => {
@@ -137,7 +140,7 @@ test('applyAction validates type, key format and reason before creating any stat
     ['delete', 'PROJ-7', undefined, 'unknown action type'],
     ['', 'PROJ-7', undefined, 'unknown action type'],
     ['move', 'PROJ-7', undefined, 'unknown action type'],
-    ['ack', 'PROJ-7', 'nope', 'reason must be one of ci_failing, changes_requested, review_requested, new_pr_comments, new_jira_comments, merged_not_in_test, ready_to_merge, missing_qa_instructions, missing_fix_version, merged_multi_pr, auto_transition_blocked, auto_transitioned'],
+    ['ack', 'PROJ-7', 'nope', 'reason must be one of changes_requested, qa_rejected, ci_failing, review_requested, new_pr_comments, new_jira_comments, ready_to_merge, status_changed, auto_transition_blocked, merged_multi_pr, merged_not_in_test, auto_transitioned'],
   ];
   for (const [type, key, reason, error] of cases) {
     expect(applyAction({ state, config, type, key, reason })).toEqual({ error, status: 400 });
