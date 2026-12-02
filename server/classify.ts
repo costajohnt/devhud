@@ -78,6 +78,16 @@ export interface ClassifyResult {
   newComments: NewComment[];
 }
 
+// How long the auto_transitioned FYI can show after the move.
+export const AUTO_TRANSITIONED_FYI_DAYS = 7;
+
+// A failure's stable kind for ack scoping: each "; "-separated part up to
+// its first ": ", so "could not set fix version 1.2: Jira 500: {trace id}"
+// is "could not set fix version 1.2" and a retry failing the same way with
+// a different response body is the same event.
+export const failureKind = (error: string | undefined): string =>
+  (error ?? '').split('; ').map(part => part.split(': ')[0]).join('; ');
+
 // State.autoTransitioned key: one ledger entry per (card, merged PR).
 export const autoTransitionId = (key: string, pr: { repo: string; number: number }): string => `${key}@${pr.repo}#${pr.number}`;
 
@@ -164,9 +174,12 @@ export function classifyCard({ card, pr, cs, statuses, username, usernames, igno
     else if (rec.seenInTest) rec.leftTest = true;
     if (rec.ok) {
       // FYI for the move, during the card's first stay In Test only (a
-      // human moving it back after a QA bounce is not this event). Records
-      // from before #175 carry no pr and are not news.
-      if (rec.pr && inTest && !rec.leftTest) attention.push('auto_transitioned');
+      // human moving it back after a QA bounce is not this event), and for
+      // AUTO_TRANSITIONED_FYI_DAYS at most: a bounce out and back between
+      // two refreshes is never seen. Records from before #175 carry no pr
+      // and are not news.
+      const stale = Date.parse(now) - Date.parse(rec.at) > AUTO_TRANSITIONED_FYI_DAYS * 86_400_000;
+      if (rec.pr && inTest && !rec.leftTest && !stale) attention.push('auto_transitioned');
     } else if (!rec.skipped && !rec.readBackPending) {
       // A decision: a readiness block or the multi-PR label while the merge
       // is still unhandled; a POSTed move that failed or read back as some
@@ -176,7 +189,7 @@ export function classifyCard({ card, pr, cs, statuses, username, usernames, igno
       const posted = rec.from !== undefined;
       if (posted ? !inTest && !rec.seenInTest : attention.includes('merged_not_in_test')) {
         attention.push(rec.multiPr ? 'merged_multi_pr' : 'auto_transition_blocked');
-        event = `${autoTransitionId(card.key, pr)}|${rec.multiPr ? 'multi-pr' : rec.error ?? ''}`;
+        event = `${autoTransitionId(card.key, pr)}|${rec.multiPr ? 'multi-pr' : failureKind(rec.error)}`;
       }
     }
   }

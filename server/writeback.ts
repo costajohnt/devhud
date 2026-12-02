@@ -382,19 +382,31 @@ export function fixVersionFor(map: Record<string, string>, branch: string | unde
 // Jira's description field holds ~32k characters; a huge PR body must not
 // turn the QA write into a 400.
 export const QA_BLOCK_MAX = 10_000;
+// What the description (existing text plus the block) may grow to, under
+// Jira's ~32k limit with room for the ADF divider.
+export const DESCRIPTION_MAX = 30_000;
+const QA_HEAD = 'QA instructions\n\n';
+const seeMore = (pr: PrInfo) => `\n\n... see ${pr.url}`;
 
 // The QA block to append: the template filled in, else the PR body and
 // link. Headed "QA instructions" unless the content already says so, so the
 // missing_qa_instructions detector (hasQaInstructions) passes afterwards.
-// null when there is nothing to build it from.
-export function qaBlock(template: string | undefined, pr: PrInfo): string | null {
+// At most `room` characters: longer content is cut (never inside a
+// surrogate pair) and ends "... see <PR link>". null when there is nothing
+// to build it from.
+export function qaBlock(template: string | undefined, pr: PrInfo, room = QA_BLOCK_MAX): string | null {
   const body = pr.body.trim();
   const fill: Record<string, string> = { prTitle: pr.title, prUrl: pr.url, prBody: body };
   const content = template ? template.replace(/\{(prTitle|prUrl|prBody)\}/g, (_, k: string) => fill[k]!)
     : body ? `${body}\n\nPR: ${pr.url}` : null;
   if (!content?.trim()) return null;
-  const capped = content.length > QA_BLOCK_MAX ? `${content.slice(0, QA_BLOCK_MAX)}\n\n... see ${pr.url}` : content;
-  return hasQaInstructions(capped) ? capped : `QA instructions\n\n${capped}`;
+  let text = content;
+  if (text.length > room - QA_HEAD.length) {
+    let keep = Math.max(0, room - QA_HEAD.length - seeMore(pr).length);
+    if (/[\uD800-\uDBFF]/.test(text[keep - 1] ?? '')) keep--;
+    text = text.slice(0, keep) + seeMore(pr);
+  }
+  return hasQaInstructions(text) ? text : QA_HEAD + text;
 }
 
 // What a card still needs before it may move to In Test (#175): null fields
@@ -416,8 +428,13 @@ export function planReadiness(card: Pick<Card, 'labels' | 'fixVersions' | 'descr
     if ('name' in m) fixVersion = m.name; else errors.push(m.error);
   }
   let qa: string | null = null;
-  if (!hasQaInstructions(card.description)) {
-    qa = qaBlock(cfg.qaTemplate, pr);
+  // The block's budget is what the existing description leaves under
+  // DESCRIPTION_MAX; too little for even the heading and the link blocks.
+  const room = Math.min(QA_BLOCK_MAX, DESCRIPTION_MAX - card.description.length);
+  if (!hasQaInstructions(card.description) && room < QA_HEAD.length + seeMore(pr).length) {
+    errors.push('no QA instructions: description too long to append QA instructions');
+  } else if (!hasQaInstructions(card.description)) {
+    qa = qaBlock(cfg.qaTemplate, pr, room);
     if (qa === null) errors.push(cfg.qaTemplate
       ? 'no QA instructions: autoTransition.qaTemplate rendered empty for this PR'
       : 'no QA instructions: no autoTransition.qaTemplate and the PR body is empty');
@@ -530,7 +547,7 @@ export async function autoTransitionMergedCards({ state, configPath, loadConfigF
   let succeeded = 0;
   let failed = 0;
   // Settle a POSTed transition from its read-back status ('' = unreadable).
-  const settle = (id: string, key: string, event: Pick<AutoTransitionRecord, 'from' | 'pr' | 'wrote'>, back: string) => {
+  const settle = (id: string, key: string, event: Pick<AutoTransitionRecord, 'from' | 'pr' | 'wrote' | 'seenInTest' | 'leftTest'>, back: string) => {
     if (sameStatus(back, statuses.inTest)) {
       console.log(`auto-transition: ${key} ${event.from} -> ${back}${event.wrote?.length ? ` (set ${event.wrote.join(', ')})` : ''}`);
       ledger[id] = { at: now(), ok: true, ...event, to: back };
@@ -551,11 +568,29 @@ export async function autoTransitionMergedCards({ state, configPath, loadConfigF
     }
   };
   // Last tick's POSTs whose read-back failed: one more read, then settled
-  // either way (the card may no longer be a candidate once it moved).
+  // either way (the card may no longer be a candidate once it moved). By now
+  // the card may have moved on (a tester took it from In Test to QA Passed),
+  // so the move counts if the board already saw the card In Test, or the
+  // changelog has it entering In Test since just before the POST. rec.at is
+  // stamped before the POST; the 5 minute margin absorbs clock skew, and the
+  // pre-POST changelog check already ruled out an earlier post-merge In Test.
   for (const [id, rec] of Object.entries(ledger)) {
     if (!rec.readBackPending) continue;
     const key = id.slice(0, id.indexOf('@'));
-    settle(id, key, { from: rec.from, pr: rec.pr, ...(rec.wrote ? { wrote: rec.wrote } : {}) }, (await readBack(key)) ?? '');
+    let live: LiveStatus | null = null;
+    try {
+      live = await getIssueStatusFn(config.jira, key);
+    } catch (e) {
+      console.error(`auto-transition: ${key} read-back failed again — ${(e as Error).message}`);
+    }
+    const since = Date.parse(rec.at) - 5 * 60_000;
+    const reached = rec.seenInTest ? rec.to ?? primaryStatus(statuses.inTest)
+      : live && sameStatus(live.status, statuses.inTest) ? live.status
+      : live?.statusChanges?.find(c => sameStatus(c.to, statuses.inTest) && Date.parse(c.at) >= since)?.to;
+    settle(id, key, {
+      from: rec.from, pr: rec.pr, ...(rec.wrote ? { wrote: rec.wrote } : {}),
+      ...(rec.seenInTest ? { seenInTest: true } : {}), ...(rec.leftTest ? { leftTest: true } : {}),
+    }, reached ?? live?.status ?? '');
   }
 
   // Cards flagged merged_not_in_test are always routed to needs_attention
@@ -640,6 +675,7 @@ export async function autoTransitionMergedCards({ state, configPath, loadConfigF
     if (writeError) { block(writeError, after, { writeFailed: true }); continue; }
 
     const event = { from: live.status, pr: prName, ...(wrote.length ? { wrote } : {}) };
+    const postedAt = now();
     try {
       await transitionCardFn(config.jira, item.key, primaryStatus(statuses.inTest));
     } catch (e) {
@@ -654,7 +690,7 @@ export async function autoTransitionMergedCards({ state, configPath, loadConfigF
     // status is not a failure yet: next tick reads it once more.
     const back = await readBack(item.key);
     if (back === null) {
-      ledger[id] = { at: now(), ok: false, readBackPending: true, error: 'transitioned; status read-back pending', ...event };
+      ledger[id] = { at: postedAt, ok: false, readBackPending: true, error: 'transitioned; status read-back pending', ...event };
       continue;
     }
     settle(id, item.key, event, back);

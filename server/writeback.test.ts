@@ -1,6 +1,6 @@
 import { test, expect, vi, afterEach } from 'vitest';
-import { buildAdfDoc, findTransition, checkWriteGate, performWrite, transitionCard, commentCard, commentPr, autoTransitionMergedCards, getIssueStatus, recordPostedComment, POSTED_COMMENT_IDS_MAX, type LiveStatus, updateIssue, appendToAdf, fixVersionFor, qaBlock, planReadiness, QA_BLOCK_MAX } from './writeback.ts';
-import { classifyCard, hasQaInstructions } from './classify.ts';
+import { buildAdfDoc, findTransition, checkWriteGate, performWrite, transitionCard, commentCard, commentPr, autoTransitionMergedCards, getIssueStatus, recordPostedComment, POSTED_COMMENT_IDS_MAX, type LiveStatus, updateIssue, appendToAdf, fixVersionFor, qaBlock, planReadiness, QA_BLOCK_MAX, DESCRIPTION_MAX } from './writeback.ts';
+import { classifyCard, failureKind, hasQaInstructions } from './classify.ts';
 import { adfToText } from './jira.ts';
 import { emptyState, emptySnapshot } from './state.ts';
 import { mkdtempSync, writeFileSync } from 'node:fs';
@@ -1154,7 +1154,7 @@ test('review item 1: a failed read-back GET is not a failure; the next tick read
       state.snapshot!.buckets.needs_attention = [];
       const readBack = vi.fn((_c: JiraConfig, _k: string, _w?: boolean) => second as Promise<LiveStatus>);
       await autoRun(state, rulesConfig(), { transitionCardFn, getIssueStatusFn: readBack });
-      expect(readBack).toHaveBeenCalledWith(baseAutoConfig.jira, 'PROJ-1', false);
+      expect(readBack).toHaveBeenCalledWith(baseAutoConfig.jira, 'PROJ-1'); // with the changelog
       expect(state.autoTransitioned!['PROJ-1@o/r#1']).toEqual({ at: 'T', ...want });
       expect(transitionCardFn).toHaveBeenCalledOnce();
       // Settled: no third read.
@@ -1186,7 +1186,7 @@ test('review item 2: acks on merged_multi_pr / auto_transition_blocked hold for 
 
 test('review item 3: the auto_transitioned FYI does not come back after a QA bounce and a human move back', () => {
   // Reviewer probe P1.
-  const rec: AutoTransitionRecord = { at: '2026-07-01T01:00:00Z', ok: true, from: 'In Progress', to: 'In Test', pr: 'o/r#1' };
+  const rec: AutoTransitionRecord = { at: '2026-07-08T01:00:00Z', ok: true, from: 'In Progress', to: 'In Test', pr: 'o/r#1' };
   const cs = kCs();
   expect(classify(kCard({ status: 'In Test' }), kPr(), cs, rec)).toContain('auto_transitioned');
   cs.ackedReasons = ['auto_transitioned'];
@@ -1251,4 +1251,84 @@ test('review item 8: the QA block is capped so a huge PR body cannot 400 the des
   expect(block.endsWith('... see https://gh/o/r/pull/1')).toBe(true);
   expect(hasQaInstructions(block)).toBe(true);
   expect(qaBlock(undefined, PR1)).not.toContain('... see');
+});
+
+// --- PR #182 review round 2 ---
+
+test('review r2 item 1: a pending read-back counts the move once the card reached In Test, even if it has moved on since', async () => {
+  const restore = silence();
+  try {
+    const pending = async () => {
+      const state = readinessState({ fixVersions: ['1'], description: 'QA instructions' });
+      const pre = liveStatus();
+      const getIssueStatusFn = vi.fn((cfg: JiraConfig, key: string, withChanges = true) => withChanges ? pre(cfg, key) : Promise.reject(new Error('Jira 502')));
+      await autoRun(state, rulesConfig(), { getIssueStatusFn, now: () => '2026-07-01T10:00:00.000Z' });
+      state.snapshot!.buckets.needs_attention = [];
+      return state;
+    };
+    const id = 'PROJ-1@o/r#1';
+    // Reviewer probe A: the board saw it In Test, then a tester moved it to QA Passed.
+    const a = await pending();
+    expect(a.autoTransitioned![id]).toMatchObject({ readBackPending: true, at: '2026-07-01T10:00:00.000Z' });
+    const cs = kCs();
+    classify(kCard({ status: 'In Test' }), kPr(), cs, a.autoTransitioned![id]!);
+    await autoRun(a, rulesConfig(), { getIssueStatusFn: vi.fn().mockResolvedValue({ status: 'QA Passed', statusCategory: 'indeterminate' }) });
+    expect(a.autoTransitioned![id]).toMatchObject({ ok: true, to: 'In Test', seenInTest: true });
+    expect(classify(kCard({ status: 'QA Passed' }), kPr(), cs, a.autoTransitioned![id]!)).toEqual([]);
+    // Not seen by the board, but the changelog has it entering In Test (Jira clock a little behind).
+    const b = await pending();
+    await autoRun(b, rulesConfig(), { getIssueStatusFn: vi.fn().mockResolvedValue({ status: 'QA Passed', statusCategory: 'indeterminate', statusChanges: [
+      { to: 'In Test', at: '2026-07-01T09:59:30.000+0000' }, { to: 'QA Passed', at: '2026-07-01T10:01:00.000+0000' },
+    ] }) });
+    expect(b.autoTransitioned![id]).toMatchObject({ ok: true, to: 'In Test' });
+    // An In Test entry well before the POST is not this move.
+    const c = await pending();
+    await autoRun(c, rulesConfig(), { getIssueStatusFn: vi.fn().mockResolvedValue({ status: 'Ready for Release', statusCategory: 'indeterminate', statusChanges: [
+      { to: 'In Test', at: '2026-06-20T09:00:00.000+0000' },
+    ] }) });
+    expect(c.autoTransitioned![id]).toMatchObject({ ok: false, error: 'transitioned, but Jira reads the status back as Ready for Release' });
+    // Seen In Test and the second read fails too: still a success.
+    const d = await pending();
+    classify(kCard({ status: 'In Test' }), kPr(), kCs(), d.autoTransitioned![id]!);
+    await autoRun(d, rulesConfig(), { getIssueStatusFn: vi.fn().mockRejectedValue(new Error('Jira 502')) });
+    expect(d.autoTransitioned![id]).toMatchObject({ ok: true, to: 'In Test' });
+  } finally { restore(); }
+});
+
+test('review r2 item 2: the QA block cap never splits a surrogate pair', () => {
+  // Reviewer probe B.
+  for (const pad of ['a', 'ab']) {
+    const block = qaBlock(undefined, { ...PR1, body: pad + '\u{1F600}'.repeat(6000) })!;
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(block), pad).toBe(false);
+    expect(block.length).toBeLessThanOrEqual(QA_BLOCK_MAX);
+  }
+});
+
+test('review r2 item 3: the QA block fits what the existing description leaves; too little room blocks', () => {
+  const rules = rulesConfig().autoTransition!;
+  const big = { ...PR1, body: 'x'.repeat(20_000) };
+  const plan = planReadiness({ labels: [], fixVersions: ['1'], description: 'd'.repeat(25_000) }, big, rules);
+  expect(plan.error).toBeNull();
+  expect(plan.qa!.length).toBeLessThanOrEqual(DESCRIPTION_MAX - 25_000);
+  expect(plan.qa!.endsWith('... see https://gh/o/r/pull/1')).toBe(true);
+  expect(hasQaInstructions(plan.qa!)).toBe(true);
+  const full = planReadiness({ labels: [], fixVersions: ['1'], description: 'd'.repeat(DESCRIPTION_MAX - 10) }, big, rules);
+  expect(full).toMatchObject({ qa: null, error: 'no QA instructions: description too long to append QA instructions' });
+});
+
+test('review r2 item 5: the auto_transitioned FYI expires after a week', () => {
+  const rec = (at: string): AutoTransitionRecord => ({ at, ok: true, from: 'In Progress', to: 'In Test', pr: 'o/r#1' });
+  expect(classify(kCard({ status: 'In Test' }), kPr(), kCs(), rec('2026-07-04T00:00:00Z'))).toContain('auto_transitioned');
+  expect(classify(kCard({ status: 'In Test' }), kPr(), kCs(), rec('2026-07-02T23:00:00Z'))).not.toContain('auto_transitioned');
+});
+
+test('review r2 item 6: an ack survives a retry that fails the same way with a different Jira response body', () => {
+  expect(failureKind('could not set fix version 1.2: Jira 500: {"traceId":"a1"}')).toBe('could not set fix version 1.2');
+  expect(failureKind('no fix version: base branch x is not in y; no QA instructions: no template')).toBe('no fix version; no QA instructions');
+  const cs = kCs();
+  const rec = (error: string): AutoTransitionRecord => ({ at: 'T', ok: false, error, retryKey: 'k', writeFailed: true });
+  expect(classify(kCard(), kPr(), cs, rec('could not set QA instructions: Jira 500: {"traceId":"a1"}'))).toContain('auto_transition_blocked');
+  cs.ackedReasons = ['auto_transition_blocked'];
+  expect(classify(kCard(), kPr(), cs, rec('could not set QA instructions: Jira 500: {"traceId":"b2"}'))).not.toContain('auto_transition_blocked');
+  expect(classify(kCard(), kPr(), cs, rec('could not set fix version 1.2: Jira 400: no such version'))).toContain('auto_transition_blocked');
 });
