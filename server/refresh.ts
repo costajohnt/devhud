@@ -258,7 +258,7 @@ function classifyCards({ cards, linked, state, config, degraded }: {
     }
     const prDegraded = degraded === 'all'
       || (degraded !== null && (pr ? degraded.has(pr.repo) : degraded.size > 0));
-    const autoTransition = pr ? state.autoTransitioned?.[autoTransitionId(card.key, pr)] : undefined;
+    const autoTransition = pr && config.autoTransitionMerged ? state.autoTransitioned?.[autoTransitionId(card.key, pr)] : undefined;
     const { bucket, attention, newComments } = classifyCard({ card, pr, cs, statuses, username, usernames, ignoreAuthors, prDegraded, postedCommentIds: state.postedCommentIds ?? [], autoTransition });
     if (prRef && pr?.state === 'open') {
       const acks = (cs.ackedReasons ?? []).filter(r => PR_ACK_REASONS.includes(r));

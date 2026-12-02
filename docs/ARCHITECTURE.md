@@ -101,7 +101,7 @@ Freshness is server-owned: `index.ts` runs its own refresh loop (`refreshInterva
   ownPrs: { ["owner/repo#n"]: { lastSeenPr, ackedReasons } },  // card-less PRs' seen horizon + acks (optional)
   queueSeen: { ["KEY:reason" | "owner/repo#n:reason"]: isoString },  // when each state-reason queue entry first appeared (optional)
   filedMeta: { fullFetchAt, accountId, baseUrl },  // provenance of lastFiled (optional)
-  autoTransitioned: { ["KEY@owner/repo#n"]: { at, ok, error?, skipped?, from?, to?, pr?, wrote?, retryKey?, multiPr? } },  // autoTransitionMerged ledger (optional); from/to/pr/at is the event
+  autoTransitioned: { ["KEY@owner/repo#n"]: { at, ok, error?, skipped?, from?, to?, pr?, wrote?, retryKey?, multiPr?, writeFailed?, readBackPending?, seenInTest?, leftTest? } },  // autoTransitionMerged ledger (optional); from/to/pr/at is the event
   postedCommentIds: string[]  // Jira comments write-back posted, excluded from the own-reply watermark (optional)
 }
 ```
@@ -160,8 +160,10 @@ where it already is.
 | `missing_qa_instructions` | badge | Card is in the configured "In Test" status and its description has no QA/test instructions. Renders as the "No QA Instructions" pill. |
 | `missing_fix_version` | badge | Card is in the configured "In Test" status and has no fix version set. Renders as the "No Fix Version" pill, or "No Fix Version or QA" when both hand-off reasons fire. |
 | `merged_multi_pr` | badge | `merged_not_in_test` holds and auto-transition left the card alone because it carries `autoTransition.multiPrLabel` (`state.autoTransitioned` entry with `multiPr`). |
-| `auto_transition_blocked` | badge | `merged_not_in_test` holds and the auto-transition attempt for this PR failed: a readiness value could not be built or written, the transition failed, or the read-back was not In Test. The queue detail is the specific failure. |
-| `auto_transitioned` | badge | Auto-transition moved the card for this PR (`ok: true` entry) and the card is In Test. Informational; ack to dismiss. |
+| `auto_transition_blocked` | badge | The auto-transition attempt for this PR failed. A readiness value could not be built or written: shown while `merged_not_in_test` holds. The POSTed transition failed or read back as another status: shown until the card is first seen In Test. The queue detail is the specific failure. |
+| `auto_transitioned` | badge | Auto-transition moved the card for this PR (`ok: true` entry with `pr`) and the card is in its first stay In Test since. Informational; ack to dismiss. |
+
+All three show only while `autoTransitionMerged` is on. An ack of `merged_multi_pr` or `auto_transition_blocked` covers one event (`cardState.autoTransitionEvent`: ledger id plus error); a different event re-raises it.
 
 The routing set is `ROUTING_REASONS`, derived from the `routing` column of the table in `reasons.ts`. It exists because the
 `Bucket` enum conflates both axes, so before the split any pending event had to

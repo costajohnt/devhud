@@ -154,13 +154,40 @@ export function classifyCard({ card, pr, cs, statuses, username, usernames, igno
   }
 
   // Auto-transition outcomes (writeback.ts autoTransitionMergedCards, #175).
-  // A successful move is an informational, ackable item while the card sits
-  // In Test. A block (readiness failure, failed or unconfirmed transition,
-  // multi-PR label) asks for a decision while the merge is still unhandled;
-  // a skip (a human moved the card first) needs nothing.
-  if (autoTransition?.ok && sameStatus(card.status, statuses.inTest)) attention.push('auto_transitioned');
-  if (autoTransition && !autoTransition.ok && !autoTransition.skipped && attention.includes('merged_not_in_test')) {
-    attention.push(autoTransition.multiPr ? 'merged_multi_pr' : 'auto_transition_blocked');
+  // The caller passes the record only while autoTransitionMerged is on.
+  const rec = autoTransition;
+  let event: string | null = null;
+  if (rec && pr) {
+    const inTest = sameStatus(card.status, statuses.inTest);
+    // The record is mutated in place (persisted with state, like cs).
+    if (inTest) rec.seenInTest = true;
+    else if (rec.seenInTest) rec.leftTest = true;
+    if (rec.ok) {
+      // FYI for the move, during the card's first stay In Test only (a
+      // human moving it back after a QA bounce is not this event). Records
+      // from before #175 carry no pr and are not news.
+      if (rec.pr && inTest && !rec.leftTest) attention.push('auto_transitioned');
+    } else if (!rec.skipped && !rec.readBackPending) {
+      // A decision: a readiness block or the multi-PR label while the merge
+      // is still unhandled; a POSTed move that failed or read back as some
+      // other status while the card has not reached In Test (merged_not_in_
+      // test may be gone: the card can sit in a post-test status). A skip
+      // (a human moved the card first) needs nothing.
+      const posted = rec.from !== undefined;
+      if (posted ? !inTest && !rec.seenInTest : attention.includes('merged_not_in_test')) {
+        attention.push(rec.multiPr ? 'merged_multi_pr' : 'auto_transition_blocked');
+        event = `${autoTransitionId(card.key, pr)}|${rec.multiPr ? 'multi-pr' : rec.error ?? ''}`;
+      }
+    }
+  }
+  // Event-scoped acks for the two decision reasons: an ack covers the event
+  // it was shown for, and a different one (another merged PR, a different
+  // failure) re-raises even though the reason never cleared. Not while PR
+  // data is degraded, same as ack pruning below.
+  if (!prDegraded && event !== (cs.autoTransitionEvent ?? null)) {
+    const kept = (cs.ackedReasons ?? []).filter(r => r !== 'merged_multi_pr' && r !== 'auto_transition_blocked');
+    cs.ackedReasons = kept.length ? kept : null;
+    cs.autoTransitionEvent = event;
   }
 
   // An In Test card without QA instructions is invisible to QA: nudge the

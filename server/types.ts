@@ -427,6 +427,11 @@ export interface CardState {
   // CARD_STATE_RETENTION_DAYS are pruned (refresh.ts). Optional: absent in
   // older state files, stamped on the next refresh.
   lastSeenAt?: string | null;
+  // The auto-transition event (ledger id + error) merged_multi_pr or
+  // auto_transition_blocked last showed for. An ack of either reason holds
+  // only for that event: when it changes (another PR merges, a retry fails
+  // differently) classifyCard drops the ack. Optional: absent until set.
+  autoTransitionEvent?: string | null;
 }
 
 // One auto-transition attempt, keyed in State.autoTransitioned by
@@ -453,6 +458,18 @@ export interface AutoTransitionRecord {
   retryKey?: string;
   // Blocked by the multi-PR label rather than a readiness failure.
   multiPr?: boolean;
+  // A readiness write failed (Jira error): retryKey also carries the UTC
+  // day, so it is retried at most once a day, not every tick.
+  writeFailed?: boolean;
+  // The transition was POSTed but its status read-back GET failed: the next
+  // tick reads it back once more and settles the record either way.
+  readBackPending?: boolean;
+  // Set by classifyCard: the card has been seen In Test since this record,
+  // and then seen outside it again. They bound the auto_transitioned FYI to
+  // the card's first stay In Test, and a failed move's decision item to
+  // before the card first reaches In Test.
+  seenInTest?: boolean;
+  leftTest?: boolean;
 }
 
 export interface CelebratedEntry {
