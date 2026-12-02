@@ -56,7 +56,7 @@ export function applyAction(args: {
   const result = applyActionToSnapshot(args);
   // Every action can change attention, so the queue is rebuilt
   // from the edited snapshot rather than patched alongside it.
-  if (!('error' in result) && args.state.snapshot) rebuildQueue(args.state.snapshot, args.config.jira.statuses, args.state.queueSeen);
+  if (!('error' in result) && args.state.snapshot) rebuildQueue(args.state.snapshot, args.config.jira.statuses, args.state.queueSeen, args.state.autoTransitioned);
   return result;
 }
 

@@ -2,9 +2,9 @@
 // one entry per (card, attention reason), ranked. Derived purely from the
 // snapshot's board items, so it is rebuilt after every refresh and every
 // action and can never drift from the badges the board shows.
-import { primaryStatus, sameStatus } from './classify.ts';
+import { autoTransitionId, primaryStatus, sameStatus } from './classify.ts';
 import { REASONS, QUEUE_REASONS, isReason } from './reasons.ts';
-import type { Item, JiraStatuses, QueueEntry, ReviewRequest, Snapshot, StatusGroup, UnlinkedPr } from './types.ts';
+import type { AutoTransitionRecord, Item, JiraStatuses, QueueEntry, ReviewRequest, Snapshot, StatusGroup, UnlinkedPr } from './types.ts';
 
 // Every reason the queue knows how to render (reasons.ts). Also the
 // allowlist for a per-reason ack (actions.ts), so an ack can't name something
@@ -14,7 +14,11 @@ export { QUEUE_REASONS };
 const plural = (n: number, word: string) => `${n} new ${word}${n === 1 ? '' : 's'}`;
 const authors = (names: string[]) => [...new Set(names)].join(', ');
 
-function entry(item: Item, reason: string, statuses: JiraStatuses): QueueEntry | null {
+// ledger is State.autoTransitioned: the auto-transition reasons read their
+// details (read-back status, the specific block) from it.
+type Ledger = Record<string, AutoTransitionRecord> | undefined;
+
+function entry(item: Item, reason: string, statuses: JiraStatuses, ledger?: Ledger): QueueEntry | null {
   const pr = item.pr;
   const prName = pr ? `${pr.repo}#${pr.number}` : '';
   const base = { id: `${item.key}:${reason}`, kind: 'card' as const, key: item.key, summary: item.summary, reason, priority: isReason(reason) ? REASONS[reason].priority : 3, detail: null as string | null, at: item.updatedAt };
@@ -51,6 +55,16 @@ function entry(item: Item, reason: string, statuses: JiraStatuses): QueueEntry |
       return { ...base, title: `Add QA instructions to ${item.key}`, url: item.jiraUrl };
     case 'missing_fix_version':
       return { ...base, title: `Set a fix version on ${item.key}`, url: item.jiraUrl };
+    case 'auto_transitioned': {
+      const rec = pr ? ledger?.[autoTransitionId(item.key, pr)] : undefined;
+      return pr && { ...base, title: `Moved ${item.key} to ${rec?.to || primaryStatus(statuses.inTest)} after ${prName} merged`, url: item.jiraUrl, detail: rec?.wrote?.length ? `Also set: ${rec.wrote.join('; ')}` : null };
+    }
+    case 'merged_multi_pr':
+      return { ...base, title: `PR merged on ${item.key}, other PRs still open?`, url: item.jiraUrl };
+    case 'auto_transition_blocked': {
+      const rec = pr ? ledger?.[autoTransitionId(item.key, pr)] : undefined;
+      return { ...base, title: `${item.key} not moved to ${primaryStatus(statuses.inTest)}: needs a decision`, url: item.jiraUrl, detail: rec?.error ?? null };
+    }
     default:
       return null;
   }
@@ -68,7 +82,7 @@ const firstSeen = (e: QueueEntry, seen: Record<string, string> | undefined): Que
 
 // Highest priority first; within a priority, whoever has waited longest
 // first (entries with no timestamp last).
-export function buildQueue(groups: StatusGroup[], statuses: JiraStatuses, reviewRequests: ReviewRequest[] = [], unlinkedPrs: UnlinkedPr[] = [], seen?: Record<string, string>): QueueEntry[] {
+export function buildQueue(groups: StatusGroup[], statuses: JiraStatuses, reviewRequests: ReviewRequest[] = [], unlinkedPrs: UnlinkedPr[] = [], seen?: Record<string, string>, ledger?: Ledger): QueueEntry[] {
   const out: QueueEntry[] = [];
   // The user's PRs with no card: the same PR reasons a card's PR produces,
   // rendered through the same entry() as an item keyed by the PR ref.
@@ -97,7 +111,7 @@ export function buildQueue(groups: StatusGroup[], statuses: JiraStatuses, review
   for (const { items } of groups) {
     for (const item of items) {
       for (const reason of item.attention) {
-        const e = entry(item, reason, statuses);
+        const e = entry(item, reason, statuses, ledger);
         if (e) out.push(firstSeen(e, seen));
       }
     }
@@ -111,6 +125,6 @@ export function buildQueue(groups: StatusGroup[], statuses: JiraStatuses, review
     || a.key.localeCompare(b.key));
 }
 
-export const rebuildQueue = (snap: Snapshot, statuses: JiraStatuses, seen: Record<string, string> | undefined): void => {
-  snap.queue = buildQueue(snap.groups, statuses, snap.reviewRequests, snap.unlinkedPrs, seen);
+export const rebuildQueue = (snap: Snapshot, statuses: JiraStatuses, seen: Record<string, string> | undefined, ledger?: Ledger): void => {
+  snap.queue = buildQueue(snap.groups, statuses, snap.reviewRequests, snap.unlinkedPrs, seen, ledger);
 };

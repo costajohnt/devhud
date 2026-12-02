@@ -433,6 +433,31 @@ test('jira.baseUrl must be https (Basic auth would go over cleartext); demo mode
   expect(loadConfig(demo).demo).toBe(true);
 });
 
+test('autoTransition: defaults, a valid block, and readable errors for bad values (#175)', () => {
+  const base = {
+    jira: { baseUrl: 'https://x.atlassian.net', email: 'a@b.c', apiToken: 't', projectKey: 'PROJ', accountId: 'id' },
+    github: { org: 'o', repos: ['r'], username: 'u' },
+  };
+  const load = (name: string, autoTransition: unknown) => {
+    const p = join(dir, `auto-${name}.json`);
+    writeFileSync(p, JSON.stringify(autoTransition === undefined ? base : { ...base, autoTransition }));
+    return () => loadConfig(p);
+  };
+  expect(load('default', undefined)().autoTransition).toEqual({ multiPrLabel: 'multi-pr', fixVersionByBaseBranch: {} });
+  expect(load('ok', { multiPrLabel: 'needs-more-prs', fixVersionByBaseBranch: { main: '2.0', 'release/*': '1.2', '*': 'next' }, qaTemplate: 'Steps: {prBody}' })().autoTransition)
+    .toEqual({ multiPrLabel: 'needs-more-prs', fixVersionByBaseBranch: { main: '2.0', 'release/*': '1.2', '*': 'next' }, qaTemplate: 'Steps: {prBody}' });
+  expect(load('partial', { qaTemplate: 'x' })().autoTransition).toEqual({ multiPrLabel: 'multi-pr', fixVersionByBaseBranch: {}, qaTemplate: 'x' });
+  const bad: [string, unknown, RegExp][] = [
+    ['array', [], /invalid "autoTransition" \(\[\]\); must be an object/],
+    ['label', { multiPrLabel: '' }, /invalid "autoTransition.multiPrLabel" \(""\); must be a non-empty string/],
+    ['map-array', { fixVersionByBaseBranch: ['main'] }, /invalid "autoTransition.fixVersionByBaseBranch"/],
+    ['map-glob', { fixVersionByBaseBranch: { 'rel*ease': '1.2' } }, /keys must be a branch name, or a prefix ending in a single trailing "\*"/],
+    ['map-value', { fixVersionByBaseBranch: { main: 2 } }, /invalid "autoTransition.fixVersionByBaseBranch\["main"\]" \(2\); must be a non-empty fix version name/],
+    ['template', { qaTemplate: 5 }, /invalid "autoTransition.qaTemplate" \(5\)/],
+  ];
+  for (const [name, v, err] of bad) expect(load(name, v), name).toThrow(err);
+});
+
 test('jira.statusOrder passes through when a list of names, and is rejected otherwise', () => {
   const jira = { baseUrl: 'https://x.atlassian.net', email: 'a@b.c', apiToken: 't', projectKey: 'PROJ', accountId: 'id' };
   const github = { org: 'o', repos: ['r'], username: 'u' };

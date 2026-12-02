@@ -1,6 +1,6 @@
 import { readFileSync, statSync } from 'node:fs';
 import { CONFIG_PATH } from './paths.ts';
-import type { Config, JiraStatuses, GithubIdentity } from './types.ts';
+import type { AutoTransitionConfig, Config, JiraStatuses, GithubIdentity } from './types.ts';
 
 export const DEFAULT_STATUSES: JiraStatuses = { todo: 'To Do', inTest: 'In Test', done: 'Done', blocked: 'Blocked', canceled: 'Canceled' };
 
@@ -38,8 +38,36 @@ interface RawConfig {
   writeEnabled?: boolean;
   mcpWriteEnabled?: boolean;
   autoTransitionMerged?: boolean;
+  autoTransition?: { multiPrLabel?: unknown; fixVersionByBaseBranch?: unknown; qaTemplate?: unknown };
   refreshIntervalSeconds?: number;
   ignoreAuthors?: string[];
+}
+
+// Also what autoTransitionMergedCards uses for a config without the key.
+export const DEFAULT_AUTO_TRANSITION: AutoTransitionConfig = { multiPrLabel: 'multi-pr', fixVersionByBaseBranch: {} };
+
+// autoTransition's readiness rules (#175): every key optional, every value
+// a non-empty string, so a typo fails at load instead of silently blocking
+// (or skipping) every auto-transition.
+function parseAutoTransition(raw: RawConfig['autoTransition'], path: string): AutoTransitionConfig {
+  const bad = (key: string, value: unknown, want: string) =>
+    new Error(`config at ${path} has an invalid "autoTransition${key}" (${JSON.stringify(value)}); ${want}`);
+  const isText = (v: unknown): v is string => typeof v === 'string' && v.trim() !== '';
+  if (raw === undefined) return { ...DEFAULT_AUTO_TRANSITION };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw bad('', raw, 'must be an object');
+  const { multiPrLabel = DEFAULT_AUTO_TRANSITION.multiPrLabel, fixVersionByBaseBranch = {}, qaTemplate } = raw;
+  if (!isText(multiPrLabel)) throw bad('.multiPrLabel', multiPrLabel, 'must be a non-empty string');
+  if (!fixVersionByBaseBranch || typeof fixVersionByBaseBranch !== 'object' || Array.isArray(fixVersionByBaseBranch)) {
+    throw bad('.fixVersionByBaseBranch', fixVersionByBaseBranch, 'must be an object of base branch -> fix version name');
+  }
+  for (const [branch, version] of Object.entries(fixVersionByBaseBranch)) {
+    if (!branch.trim() || branch.slice(0, -1).includes('*')) {
+      throw bad('.fixVersionByBaseBranch', branch, 'keys must be a branch name, or a prefix ending in a single trailing "*"');
+    }
+    if (!isText(version)) throw bad(`.fixVersionByBaseBranch["${branch}"]`, version, 'must be a non-empty fix version name');
+  }
+  if (qaTemplate !== undefined && !isText(qaTemplate)) throw bad('.qaTemplate', qaTemplate, 'must be a non-empty string');
+  return { multiPrLabel, fixVersionByBaseBranch: fixVersionByBaseBranch as Record<string, string>, ...(qaTemplate ? { qaTemplate } : {}) };
 }
 
 // https, or plain http to this machine only (a Jira Data Center reached
@@ -259,6 +287,7 @@ export function loadConfig(path: string = CONFIG_PATH): Config {
     writeEnabled: Boolean(c.writeEnabled),
     mcpWriteEnabled: Boolean(c.mcpWriteEnabled),
     autoTransitionMerged: Boolean(c.autoTransitionMerged),
+    autoTransition: parseAutoTransition(c.autoTransition, path),
     refreshIntervalSeconds: c.refreshIntervalSeconds,
     ignoreAuthors: Array.isArray(c.ignoreAuthors) ? c.ignoreAuthors : DEFAULT_IGNORE_AUTHORS,
   };

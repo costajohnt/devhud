@@ -2,7 +2,7 @@ import { cardState } from './state.ts';
 import { linkPrsToCards, unlinked } from './link.ts';
 import { buildQueue } from './queue.ts';
 import { PR_ACK_REASONS, REASONS, isReason } from './reasons.ts';
-import { CARD_STATE_RETENTION_DAYS, prAttention, applyAcks, classifyCard, markReachedTest, isTodo, isDone, isCanceled, isBlocked, githubNewComment, jiraNewComment, statusGroups } from './classify.ts';
+import { CARD_STATE_RETENTION_DAYS, autoTransitionId, prAttention, applyAcks, classifyCard, markReachedTest, isTodo, isDone, isCanceled, isBlocked, githubNewComment, jiraNewComment, statusGroups } from './classify.ts';
 import { fetchJiraCards, fetchFiledCards, doneWatermark } from './jira.ts';
 import { fetchPrs, fetchReviewRequests, enrichPr, isThrottleMessage, resetGithubStats, formatGithubStats } from './github.ts';
 import type { Card, Pr, PrRef, State, Config, Snapshot, Item, ActivityEntry, PrLogEntry, NewComment, FiledCard, FiledMeta, ReviewRequest, DoneCard, QueueEntry } from './types.ts';
@@ -143,7 +143,7 @@ export function buildSnapshot({ cards, prs, state, config, errors, degradedPrRep
     updatedAt: new Date().toISOString(),
     dataAsOf,
     errors: { jira: errors.jira ?? null, github: errors.github ?? null },
-    groups, queue: buildQueue(groups, statuses, requests, unlinkedPrs, state.queueSeen), reviewRequests: requests,
+    groups, queue: buildQueue(groups, statuses, requests, unlinkedPrs, state.queueSeen, state.autoTransitioned), reviewRequests: requests,
     unlinkedPrs,
     // Done page and counter both come from the lifetime ledger, so they agree
     // by construction. Deriving the count from a single refresh made it shrink
@@ -268,7 +268,8 @@ function classifyCards({ cards, linked, state, config, degraded }: {
     }
     const prDegraded = degraded === 'all'
       || (degraded !== null && (pr ? degraded.has(pr.repo) : degraded.size > 0));
-    const { attention, newComments } = classifyCard({ card, pr, cs, statuses, username, usernames, ignoreAuthors, prDegraded, postedCommentIds: state.postedCommentIds ?? [] });
+    const autoTransition = pr && config.autoTransitionMerged ? state.autoTransitioned?.[autoTransitionId(card.key, pr)] : undefined;
+    const { attention, newComments } = classifyCard({ card, pr, cs, statuses, username, usernames, ignoreAuthors, prDegraded, postedCommentIds: state.postedCommentIds ?? [], autoTransition });
     if (prRef && pr?.state === 'open') {
       const acks = (cs.ackedReasons ?? []).filter(r => PR_ACK_REASONS.includes(r));
       ownPrs[prRef] = { lastSeenPr: cs.lastSeenPr, ackedReasons: acks.length ? acks : null };

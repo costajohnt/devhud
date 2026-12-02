@@ -137,7 +137,7 @@ test('applyAction validates type, key format and reason before creating any stat
     ['delete', 'PROJ-7', undefined, 'unknown action type'],
     ['', 'PROJ-7', undefined, 'unknown action type'],
     ['move', 'PROJ-7', undefined, 'unknown action type'],
-    ['ack', 'PROJ-7', 'nope', 'reason must be one of ci_failing, changes_requested, review_requested, new_pr_comments, new_jira_comments, merged_not_in_test, ready_to_merge, missing_qa_instructions, missing_fix_version'],
+    ['ack', 'PROJ-7', 'nope', 'reason must be one of ci_failing, changes_requested, review_requested, new_pr_comments, new_jira_comments, merged_not_in_test, ready_to_merge, missing_qa_instructions, missing_fix_version, merged_multi_pr, auto_transition_blocked, auto_transitioned'],
   ];
   for (const [type, key, reason, error] of cases) {
     expect(applyAction({ state, config, type, key, reason })).toEqual({ error, status: 400 });

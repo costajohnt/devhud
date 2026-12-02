@@ -1,4 +1,4 @@
-import type { Card, Pr, CardState, JiraStatuses, StatusNames, NewComment, PrComment, JiraComment, Item, StatusGroup } from './types.ts';
+import type { AutoTransitionRecord, Card, Pr, CardState, JiraStatuses, StatusNames, NewComment, PrComment, JiraComment, Item, StatusGroup } from './types.ts';
 import { STATE_REASONS } from './reasons.ts';
 // Derived from the reason table (reasons.ts); re-exported for existing importers.
 export { STATE_REASONS };
@@ -76,8 +76,23 @@ export interface ClassifyResult {
   newComments: NewComment[];
 }
 
-export function classifyCard({ card, pr, cs, statuses, username, usernames, ignoreAuthors = [], prDegraded = false, postedCommentIds = [], now = new Date().toISOString() }: {
+// How long the auto_transitioned FYI can show after the move.
+export const AUTO_TRANSITIONED_FYI_DAYS = 7;
+
+// A failure's stable kind for ack scoping: each "; "-separated part up to
+// its first ": ", so "could not set fix version 1.2: Jira 500: {trace id}"
+// is "could not set fix version 1.2" and a retry failing the same way with
+// a different response body is the same event.
+export const failureKind = (error: string | undefined): string =>
+  (error ?? '').split('; ').map(part => part.split(': ')[0]).join('; ');
+
+// State.autoTransitioned key: one ledger entry per (card, merged PR).
+export const autoTransitionId = (key: string, pr: { repo: string; number: number }): string => `${key}@${pr.repo}#${pr.number}`;
+
+export function classifyCard({ card, pr, cs, statuses, username, usernames, ignoreAuthors = [], prDegraded = false, postedCommentIds = [], autoTransition, now = new Date().toISOString() }: {
   card: Card; pr: Pr | null; cs: CardState; statuses: JiraStatuses; username: string;
+  // This card's State.autoTransitioned entry for its current PR, if any.
+  autoTransition?: AutoTransitionRecord;
   // All self usernames across identities (#108). When present, a PR comment
   // from any of these logins is treated as "self" and not flagged as new.
   // When absent, only the single `username` is treated as self (legacy path).
@@ -144,6 +159,46 @@ export function classifyCard({ card, pr, cs, statuses, username, usernames, igno
   const recentMerge = !pr?.mergedAt || Date.parse(now) - Date.parse(pr.mergedAt) < CARD_STATE_RETENTION_DAYS * 86_400_000;
   if (pr?.state === 'merged' && recentMerge && isPreTest(card, statuses) && !reachedTestSinceMerge(cs, pr)) {
     attention.push('merged_not_in_test');
+  }
+
+  // Auto-transition outcomes (writeback.ts autoTransitionMergedCards, #175).
+  // The caller passes the record only while autoTransitionMerged is on.
+  const rec = autoTransition;
+  let event: string | null = null;
+  if (rec && pr) {
+    const inTest = sameStatus(card.status, statuses.inTest);
+    // The record is mutated in place (persisted with state, like cs).
+    if (inTest) rec.seenInTest = true;
+    else if (rec.seenInTest) rec.leftTest = true;
+    if (rec.ok) {
+      // FYI for the move, during the card's first stay In Test only (a
+      // human moving it back after a QA bounce is not this event), and for
+      // AUTO_TRANSITIONED_FYI_DAYS at most: a bounce out and back between
+      // two refreshes is never seen. Records from before #175 carry no pr
+      // and are not news.
+      const stale = Date.parse(now) - Date.parse(rec.at) > AUTO_TRANSITIONED_FYI_DAYS * 86_400_000;
+      if (rec.pr && inTest && !rec.leftTest && !stale) attention.push('auto_transitioned');
+    } else if (!rec.skipped && !rec.readBackPending) {
+      // A decision: a readiness block or the multi-PR label while the merge
+      // is still unhandled; a POSTed move that failed or read back as some
+      // other status while the card has not reached In Test (merged_not_in_
+      // test may be gone: the card can sit in a post-test status). A skip
+      // (a human moved the card first) needs nothing.
+      const posted = rec.from !== undefined;
+      if (posted ? !inTest && !rec.seenInTest : attention.includes('merged_not_in_test')) {
+        attention.push(rec.multiPr ? 'merged_multi_pr' : 'auto_transition_blocked');
+        event = `${autoTransitionId(card.key, pr)}|${rec.multiPr ? 'multi-pr' : failureKind(rec.error)}`;
+      }
+    }
+  }
+  // Event-scoped acks for the two decision reasons: an ack covers the event
+  // it was shown for, and a different one (another merged PR, a different
+  // failure) re-raises even though the reason never cleared. Not while PR
+  // data is degraded, same as ack pruning below.
+  if (!prDegraded && event !== (cs.autoTransitionEvent ?? null)) {
+    const kept = (cs.ackedReasons ?? []).filter(r => r !== 'merged_multi_pr' && r !== 'auto_transition_blocked');
+    cs.ackedReasons = kept.length ? kept : null;
+    cs.autoTransitionEvent = event;
   }
 
   // An In Test card without QA instructions is invisible to QA: nudge the

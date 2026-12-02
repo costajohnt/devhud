@@ -1,10 +1,12 @@
 import { test, expect, vi, afterEach } from 'vitest';
-import { buildAdfDoc, findTransition, checkWriteGate, performWrite, transitionCard, commentCard, commentPr, autoTransitionMergedCards, getIssueStatus, recordPostedComment, POSTED_COMMENT_IDS_MAX } from './writeback.ts';
+import { buildAdfDoc, findTransition, checkWriteGate, performWrite, transitionCard, commentCard, commentPr, autoTransitionMergedCards, getIssueStatus, recordPostedComment, POSTED_COMMENT_IDS_MAX, type LiveStatus, updateIssue, appendToAdf, fixVersionFor, qaBlock, planReadiness, QA_BLOCK_MAX, DESCRIPTION_MAX } from './writeback.ts';
+import { classifyCard, failureKind, hasQaInstructions } from './classify.ts';
+import { adfToText } from './jira.ts';
 import { emptyState, emptySnapshot } from './state.ts';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import type { Card, Config, JiraConfig, GithubConfig, State, Item, PrRef } from './types.ts';
+import type { AutoTransitionConfig, AutoTransitionRecord, Card, CardState, Config, JiraConfig, GithubConfig, State, Item, Pr, PrRef } from './types.ts';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -385,10 +387,21 @@ const mergedRef = (key: string, number = 1): PrRef => ({
   repo: 'o/r', number, url: `https://gh/o/r/pull/${number}`, branch: `${key}-x`, state: 'merged', ciStatus: 'passing', reviewState: 'approved',
 });
 
+// A live card that already passes readiness (#175): a fix version and a QA
+// instructions block, no multi-PR label.
+const QA_DOC = { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'QA instructions: click it' }] }] };
+const READY = { fixVersions: ['1.0'], labels: [] as string[], description: QA_DOC as unknown };
+
+// Live-status stub. The pre-POST read (withChanges defaults true) returns
+// `pre` over READY; the post-POST read-back (withChanges false) returns `back`.
+const live = (pre: Record<string, unknown>, back = 'In Test') =>
+  vi.fn((_cfg: JiraConfig, _key: string, withChanges = true) =>
+    Promise.resolve((withChanges ? { ...READY, ...pre } : { status: back, statusCategory: 'indeterminate' }) as LiveStatus));
+
 // Live-status stub for the pre-POST re-check: by default Jira still reports
 // the card In Progress (what stateWithMergedCard's snapshot saw).
 const liveStatus = (status = 'In Progress', statusCategory: Card['statusCategory'] = 'indeterminate') =>
-  vi.fn().mockResolvedValue({ status, statusCategory });
+  live({ status, statusCategory });
 
 // Build a minimal State with one In Progress card with merged_not_in_test
 // in its attention list.
@@ -579,7 +592,7 @@ test('autoTransitionMergedCards: fires at most once per (card, merged PR), succe
     const state = stateWithMergedCard('PROJ-1');
     const ok = vi.fn().mockResolvedValue({ transitionedTo: 'In Test' });
     await autoTransitionMergedCards({ state, loadConfigFn: () => baseAutoConfig, transitionCardFn: ok, getIssueStatusFn: liveStatus(), now: () => '2026-10-04T00:00:00Z' });
-    expect(state.autoTransitioned!['PROJ-1@o/r#1']).toEqual({ at: '2026-10-04T00:00:00Z', ok: true });
+    expect(state.autoTransitioned!['PROJ-1@o/r#1']).toEqual({ at: '2026-10-04T00:00:00Z', ok: true, from: 'In Progress', to: 'In Test', pr: 'o/r#1' });
     // Same flag still present next tick (e.g. QA rejected back): no second fire.
     const again = await autoTransitionMergedCards({ state, loadConfigFn: () => baseAutoConfig, transitionCardFn: ok, getIssueStatusFn: liveStatus() });
     expect(ok).toHaveBeenCalledOnce();
@@ -633,10 +646,11 @@ test('autoTransitionMergedCards: live status unchanged (case-insensitive) -> tra
     const transitionCardFn = vi.fn().mockResolvedValue({ transitionedTo: 'In Test' });
     const getIssueStatusFn = liveStatus('in progress');
     const result = await autoTransitionMergedCards({ state, loadConfigFn: () => baseAutoConfig, transitionCardFn, getIssueStatusFn, now: () => 'T' });
-    expect(getIssueStatusFn).toHaveBeenCalledOnce();
+    expect(getIssueStatusFn).toHaveBeenCalledTimes(2); // re-check, then read-back
+    expect(getIssueStatusFn).toHaveBeenLastCalledWith(baseAutoConfig.jira, 'PROJ-1', false);
     expect(transitionCardFn).toHaveBeenCalledOnce();
     expect(result).toEqual({ attempted: 1, succeeded: 1, failed: 0 });
-    expect(state.autoTransitioned!['PROJ-1@o/r#1']).toEqual({ at: 'T', ok: true });
+    expect(state.autoTransitioned!['PROJ-1@o/r#1']).toEqual({ at: 'T', ok: true, from: 'in progress', to: 'In Test', pr: 'o/r#1' });
   } finally { restore(); }
 });
 
@@ -678,13 +692,13 @@ test('autoTransitionMergedCards: live status GET fails -> no POST, no ledger ent
     const transitionCardFn = vi.fn().mockResolvedValue({ transitionedTo: 'In Test' });
     const getIssueStatusFn = vi.fn()
       .mockRejectedValueOnce(new Error('Jira 503: unavailable'))
-      .mockResolvedValueOnce({ status: 'In Progress', statusCategory: 'indeterminate' });
+      .mockImplementation(liveStatus());
     const r1 = await autoTransitionMergedCards({ state, loadConfigFn: () => baseAutoConfig, transitionCardFn, getIssueStatusFn });
     expect(transitionCardFn).not.toHaveBeenCalled();
     expect(r1).toEqual({ attempted: 1, succeeded: 0, failed: 0 });
     expect(state.autoTransitioned!['PROJ-1@o/r#1']).toBeUndefined();
     const r2 = await autoTransitionMergedCards({ state, loadConfigFn: () => baseAutoConfig, transitionCardFn, getIssueStatusFn });
-    expect(getIssueStatusFn).toHaveBeenCalledTimes(2);
+    expect(getIssueStatusFn).toHaveBeenCalledTimes(3); // failed GET, re-check, read-back
     expect(transitionCardFn).toHaveBeenCalledOnce();
     expect(r2).toEqual({ attempted: 1, succeeded: 1, failed: 0 });
     expect(state.autoTransitioned!['PROJ-1@o/r#1']).toMatchObject({ ok: true });
@@ -696,12 +710,16 @@ test('getIssueStatus reads fields=status and maps statusCategory like jira.ts', 
   const issueOr = (body: unknown) => (url: URL | string) => Promise.resolve({ ok: true, json: () => Promise.resolve(String(url).includes('/changelog') ? { total: 0, values: [] } : body) });
   const fetchMock = vi.fn((url: URL, _init: RequestInit) => issueOr({ fields: { status: { name: 'Done', statusCategory: { key: 'done' } } } })(url));
   vi.stubGlobal('fetch', fetchMock);
-  expect(await getIssueStatus(cfg, 'PROJ-1')).toEqual({ status: 'Done', statusCategory: 'done', statusChanges: [] });
+  const empty = { fixVersions: [], labels: [], description: null };
+  expect(await getIssueStatus(cfg, 'PROJ-1')).toEqual({ status: 'Done', statusCategory: 'done', statusChanges: [], ...empty });
   const [url, init] = fetchMock.mock.calls[0]!;
-  expect(String(url)).toBe('https://x.atlassian.net/rest/api/3/issue/PROJ-1?fields=status');
+  expect(String(url)).toBe('https://x.atlassian.net/rest/api/3/issue/PROJ-1?fields=status%2CfixVersions%2Clabels%2Cdescription');
   expect((init.headers as Record<string, string>).Authorization).toMatch(/^Basic /);
   vi.stubGlobal('fetch', vi.fn(issueOr({ fields: { status: { name: 'Odd', statusCategory: { key: 'weird' } } } })));
-  expect(await getIssueStatus(cfg, 'PROJ-1')).toEqual({ status: 'Odd', statusCategory: '', statusChanges: [] });
+  expect(await getIssueStatus(cfg, 'PROJ-1')).toEqual({ status: 'Odd', statusCategory: '', statusChanges: [], ...empty });
+  // Read-back mode skips the changelog; readiness fields map from the issue.
+  vi.stubGlobal('fetch', vi.fn(issueOr({ fields: { status: { name: 'In Test' }, fixVersions: [{ name: '1.2' }, {}], labels: ['multi-pr'], description: QA_DOC } })));
+  expect(await getIssueStatus(cfg, 'PROJ-1', false)).toEqual({ status: 'In Test', statusCategory: '', fixVersions: ['1.2'], labels: ['multi-pr'], description: QA_DOC });
   vi.stubGlobal('fetch', vi.fn(() => Promise.resolve({ ok: false, status: 503, text: () => Promise.resolve('down') })));
   await expect(getIssueStatus(cfg, 'PROJ-1')).rejects.toThrow('Jira 503: down');
 });
@@ -780,7 +798,7 @@ test('autoTransitionMergedCards: skips a card that already went through QA after
     const state = stateWithMergedCard('PROJ-1');
     state.lastPrs = [{ repo: 'o/r', number: 1, url: '', title: '', body: '', branch: 'PROJ-1-x', state: 'merged', createdAt: '', updatedAt: '', mergedAt: '2026-07-01T12:00:00Z', closedAt: null, ciStatus: 'passing', reviewState: 'approved', comments: [] }];
     const transitionCardFn = vi.fn().mockResolvedValue(undefined);
-    const getIssueStatusFn = vi.fn().mockResolvedValue({ status: 'In Progress', statusCategory: 'indeterminate', statusChanges });
+    const getIssueStatusFn = live({ status: 'In Progress', statusCategory: 'indeterminate', statusChanges });
     const result = await autoTransitionMergedCards({ state, loadConfigFn: () => baseAutoConfig, transitionCardFn, getIssueStatusFn });
     return { result, transitionCardFn, ledger: state.autoTransitioned! };
   };
@@ -820,7 +838,7 @@ test('autoTransitionMergedCards: any post-merge move outside the pre-test status
     const state = stateWithMergedCard('PROJ-1');
     state.lastPrs = [{ repo: 'o/r', number: 1, url: '', title: '', body: '', branch: 'PROJ-1-x', state: 'merged', createdAt: '', updatedAt: '', mergedAt: '2026-07-01T12:00:00Z', closedAt: null, ciStatus: 'passing', reviewState: 'approved', comments: [] }];
     const transitionCardFn = vi.fn().mockResolvedValue(undefined);
-    const getIssueStatusFn = vi.fn().mockResolvedValue({ status: 'In Progress', statusCategory: 'indeterminate', statusChanges: [
+    const getIssueStatusFn = live({ status: 'In Progress', statusCategory: 'indeterminate', statusChanges: [
       { to, at: '2026-07-01T15:00:00.000+0000' }, { to: 'In Progress', at: '2026-07-02T09:00:00.000+0000' },
     ] });
     await autoTransitionMergedCards({ state, loadConfigFn: () => baseAutoConfig, transitionCardFn, getIssueStatusFn });
@@ -830,9 +848,481 @@ test('autoTransitionMergedCards: any post-merge move outside the pre-test status
   const state = stateWithMergedCard('PROJ-1');
   state.lastPrs = [{ repo: 'o/r', number: 1, url: '', title: '', body: '', branch: 'PROJ-1-x', state: 'merged', createdAt: '', updatedAt: '', mergedAt: '2026-07-01T12:00:00Z', closedAt: null, ciStatus: 'passing', reviewState: 'approved', comments: [] }];
   const transitionCardFn = vi.fn().mockResolvedValue(undefined);
-  const getIssueStatusFn = vi.fn().mockResolvedValue({ status: 'In Progress', statusCategory: 'indeterminate', statusChanges: [
+  const getIssueStatusFn = live({ status: 'In Progress', statusCategory: 'indeterminate', statusChanges: [
     { to: 'Code Review', at: '2026-07-01T15:00:00.000+0000' }, { to: 'In Progress', at: '2026-07-02T09:00:00.000+0000' },
   ] });
   await autoTransitionMergedCards({ state, loadConfigFn: () => baseAutoConfig, transitionCardFn, getIssueStatusFn });
   expect(transitionCardFn).toHaveBeenCalledTimes(1);
+});
+
+// --- #175: readiness before auto transition ---
+
+const PR1: Pr = {
+  repo: 'o/r', number: 1, url: 'https://gh/o/r/pull/1', title: 'Fix login', body: 'Click login twice.', branch: 'PROJ-1-x', baseBranch: 'release/1.2',
+  state: 'merged', createdAt: '', updatedAt: '', mergedAt: '2026-07-01T12:00:00Z', closedAt: null, ciStatus: 'passing', reviewState: 'approved', comments: [],
+};
+const rulesConfig = (rules: Partial<AutoTransitionConfig> = {}): Config =>
+  ({ ...baseAutoConfig, autoTransition: { multiPrLabel: 'multi-pr', fixVersionByBaseBranch: { 'release/*': '1.2' }, ...rules } });
+const lastCard = (o: Partial<Card> = {}): Card => ({
+  key: 'PROJ-1', summary: '', status: 'In Progress', statusCategory: 'indeterminate', fixVersions: [], labels: [], description: '',
+  url: '', createdAt: null, updatedAt: null, myAccountId: 'id', comments: [], ...o,
+});
+function readinessState(card: Partial<Card> = {}, pr: Partial<Pr> = {}): State {
+  const state = stateWithMergedCard('PROJ-1');
+  state.lastCards = [lastCard(card)];
+  state.lastPrs = [{ ...PR1, ...pr }];
+  return state;
+}
+// A live card that is NOT ready: no fix version, no description.
+const bare = (o: Record<string, unknown> = {}, back?: string) =>
+  live({ status: 'In Progress', statusCategory: 'indeterminate', fixVersions: [], labels: [], description: null, ...o }, back);
+const autoRun = (state: State, config: Config, fns: Partial<Parameters<typeof autoTransitionMergedCards>[0]> = {}) =>
+  autoTransitionMergedCards({ state, loadConfigFn: () => config, now: () => 'T', transitionCardFn: vi.fn().mockResolvedValue({ transitionedTo: 'In Test' }), getIssueStatusFn: bare(), updateIssueFn: vi.fn().mockResolvedValue(undefined), ...fns });
+
+test('fixVersionFor: exact key wins, then the longest matching prefix; "*" is the fallback (review #182 item 4)', () => {
+  const map = { main: '2.0', 'release/*': '1.2', 'release/1*': '1.x', 'hotfix/*': '1.2.1' };
+  expect(fixVersionFor(map, 'main')).toEqual({ name: '2.0' });
+  expect(fixVersionFor(map, 'hotfix/a')).toEqual({ name: '1.2.1' });
+  expect(fixVersionFor(map, 'release/1.2')).toEqual({ name: '1.x' });
+  expect(fixVersionFor(map, 'release/2.0')).toEqual({ name: '1.2' });
+  expect(fixVersionFor({ ...map, 'release/1.2': '1.2.0' }, 'release/1.2')).toEqual({ name: '1.2.0' });
+  // Reviewer probe P4: a "*" fallback must not make every release branch ambiguous.
+  expect(fixVersionFor({ main: '2.0', 'release/*': '1.2', '*': 'Backlog' }, 'release/1.2')).toEqual({ name: '1.2' });
+  expect(fixVersionFor({ main: '2.0', 'release/*': '1.2', '*': 'Backlog' }, 'develop')).toEqual({ name: 'Backlog' });
+  expect(fixVersionFor(map, 'develop')).toEqual({ error: expect.stringContaining('develop is not in autoTransition.fixVersionByBaseBranch') });
+  expect(fixVersionFor(map, undefined)).toEqual({ error: expect.stringContaining('base branch is unknown') });
+});
+
+test('qaBlock: template placeholders, PR body fallback, nothing to build from; always passes the QA detector', () => {
+  const fromTemplate = qaBlock('Steps for {prTitle}:\n{prBody}\nSee {prUrl} ($& stays literal)', PR1)!;
+  expect(fromTemplate).toBe('QA instructions\n\nSteps for Fix login:\nClick login twice.\nSee https://gh/o/r/pull/1 ($& stays literal)');
+  expect(qaBlock('Test instructions: {prBody}', PR1)).toBe('Test instructions: Click login twice.'); // already headed
+  const fromBody = qaBlock(undefined, PR1)!;
+  expect(fromBody).toBe('QA instructions\n\nClick login twice.\n\nPR: https://gh/o/r/pull/1');
+  for (const b of [fromTemplate, fromBody]) expect(hasQaInstructions(adfToText(appendToAdf(null, b)))).toBe(true);
+  expect(qaBlock(undefined, { ...PR1, body: '  ' })).toBeNull();
+  expect(qaBlock('{prBody}', { ...PR1, body: '' })).toBeNull();
+});
+
+test('appendToAdf keeps existing nodes and adds a divider; a null description becomes the block alone', () => {
+  const doc = { type: 'doc', version: 1, content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Existing', marks: [{ type: 'strong' }] }] }] };
+  const out = appendToAdf(doc as never, 'QA instructions\n\nDo it');
+  expect(out.content).toEqual([doc.content[0], { type: 'rule' }, ...buildAdfDoc('QA instructions\n\nDo it').content]);
+  expect(appendToAdf(null, 'QA instructions')).toEqual({ type: 'doc', version: 1, content: buildAdfDoc('QA instructions').content });
+});
+
+test('updateIssue PUTs the body to the issue', async () => {
+  const fetchMock = vi.fn((_u: URL, _i: RequestInit) => Promise.resolve({ ok: true, status: 204 }));
+  vi.stubGlobal('fetch', fetchMock);
+  await updateIssue(baseAutoConfig.jira, 'PROJ-1', { update: { fixVersions: [{ add: { name: '1.2' } }] } });
+  const [url, init] = fetchMock.mock.calls[0]!;
+  expect(String(url)).toBe('https://x.atlassian.net/rest/api/3/issue/PROJ-1');
+  expect(init.method).toBe('PUT');
+  expect(JSON.parse(String(init.body))).toEqual({ update: { fixVersions: [{ add: { name: '1.2' } }] } });
+});
+
+test('auto transition: sets the fix version and appends QA instructions, then transitions and records the event', async () => {
+  const restore = silence();
+  try {
+    const state = readinessState();
+    const existing = { type: 'doc', version: 1, content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Old text' }] }] };
+    const updateIssueFn = vi.fn().mockResolvedValue(undefined);
+    const transitionCardFn = vi.fn().mockResolvedValue({ transitionedTo: 'In Test' });
+    const result = await autoRun(state, rulesConfig({ qaTemplate: 'Try {prTitle}' }), { updateIssueFn, transitionCardFn, getIssueStatusFn: bare({ description: existing }) });
+    expect(result).toEqual({ attempted: 1, succeeded: 1, failed: 0 });
+    expect(updateIssueFn.mock.calls).toEqual([
+      [baseAutoConfig.jira, 'PROJ-1', { update: { fixVersions: [{ add: { name: '1.2' } }] } }],
+      [baseAutoConfig.jira, 'PROJ-1', { fields: { description: appendToAdf(existing as never, 'QA instructions\n\nTry Fix login') } }],
+    ]);
+    expect(transitionCardFn).toHaveBeenCalledWith(baseAutoConfig.jira, 'PROJ-1', 'In Test');
+    expect(state.autoTransitioned!['PROJ-1@o/r#1']).toEqual({ at: 'T', ok: true, from: 'In Progress', to: 'In Test', pr: 'o/r#1', wrote: ['fix version 1.2', 'QA instructions'] });
+  } finally { restore(); }
+});
+
+test('auto transition: a card already carrying both needs no writes', async () => {
+  const restore = silence();
+  try {
+    const updateIssueFn = vi.fn();
+    const result = await autoRun(readinessState(), rulesConfig(), { updateIssueFn, getIssueStatusFn: liveStatus() });
+    expect(result.succeeded).toBe(1);
+    expect(updateIssueFn).not.toHaveBeenCalled();
+  } finally { restore(); }
+});
+
+test('auto transition: read-back that is not In Test is not a success and is not retried', async () => {
+  const restore = silence();
+  try {
+    const state = readinessState();
+    const transitionCardFn = vi.fn().mockResolvedValue({ transitionedTo: 'In Test' });
+    const result = await autoRun(state, rulesConfig(), { transitionCardFn, getIssueStatusFn: live({ status: 'In Progress', statusCategory: 'indeterminate' }, 'Ready for Release') });
+    expect(result).toEqual({ attempted: 1, succeeded: 0, failed: 1 });
+    expect(state.autoTransitioned!['PROJ-1@o/r#1']).toEqual({ at: 'T', ok: false, error: 'transitioned, but Jira reads the status back as Ready for Release', from: 'In Progress', to: 'Ready for Release', pr: 'o/r#1' });
+    expect((await autoRun(state, rulesConfig(), { transitionCardFn })).attempted).toBe(0);
+    expect(transitionCardFn).toHaveBeenCalledOnce();
+  } finally { restore(); }
+});
+
+test('auto transition: multi-PR label (any case) blocks without writing; retried once the label is gone', async () => {
+  const restore = silence();
+  try {
+    const state = readinessState({ labels: ['Multi-PR'] });
+    const updateIssueFn = vi.fn().mockResolvedValue(undefined);
+    const transitionCardFn = vi.fn().mockResolvedValue({ transitionedTo: 'In Test' });
+    const getIssueStatusFn = bare({ labels: ['Multi-PR'] });
+    const r1 = await autoRun(state, rulesConfig(), { updateIssueFn, transitionCardFn, getIssueStatusFn });
+    expect(r1).toEqual({ attempted: 1, succeeded: 0, failed: 1 });
+    expect(updateIssueFn).not.toHaveBeenCalled();
+    expect(transitionCardFn).not.toHaveBeenCalled();
+    expect(state.autoTransitioned!['PROJ-1@o/r#1']).toMatchObject({ ok: false, multiPr: true, error: 'labelled multi-pr: other PRs may still be open', retryKey: expect.any(String) });
+    // Unchanged card: not re-read, not retried.
+    expect((await autoRun(state, rulesConfig(), { updateIssueFn, transitionCardFn, getIssueStatusFn })).attempted).toBe(0);
+    expect(getIssueStatusFn).toHaveBeenCalledOnce();
+    // Label removed (seen by the next refresh): retried and moved.
+    state.lastCards = [lastCard()];
+    const r3 = await autoRun(state, rulesConfig(), { updateIssueFn, transitionCardFn, getIssueStatusFn: bare() });
+    expect(r3).toEqual({ attempted: 1, succeeded: 1, failed: 0 });
+  } finally { restore(); }
+});
+
+test('auto transition: no mapping, unknown base branch, or no QA content blocks before any write', async () => {
+  const restore = silence();
+  try {
+    const cases: [Config, Partial<Pr>, RegExp][] = [
+      [rulesConfig({ fixVersionByBaseBranch: {} }), {}, /base branch release\/1\.2 is not in autoTransition\.fixVersionByBaseBranch/],
+      [rulesConfig({ fixVersionByBaseBranch: { 'hotfix/*': '1.2' } }), {}, /base branch release\/1\.2 is not in/],
+      [rulesConfig(), { baseBranch: undefined }, /base branch is unknown/],
+      [rulesConfig(), { body: '' }, /no QA instructions: no autoTransition\.qaTemplate and the PR body is empty/],
+      [baseAutoConfig, {}, /not in autoTransition\.fixVersionByBaseBranch/], // no autoTransition key at all: defaults, no mapping
+    ];
+    for (const [config, pr, error] of cases) {
+      const state = readinessState({}, pr);
+      const updateIssueFn = vi.fn();
+      const transitionCardFn = vi.fn();
+      const result = await autoRun(state, config, { updateIssueFn, transitionCardFn });
+      expect(result, String(error)).toEqual({ attempted: 1, succeeded: 0, failed: 1 });
+      expect(updateIssueFn, String(error)).not.toHaveBeenCalled();
+      expect(transitionCardFn, String(error)).not.toHaveBeenCalled();
+      expect(state.autoTransitioned!['PROJ-1@o/r#1']).toMatchObject({ ok: false, error: expect.stringMatching(error), retryKey: expect.any(String) });
+      expect(state.autoTransitioned!['PROJ-1@o/r#1']!.multiPr).toBeUndefined();
+    }
+  } finally { restore(); }
+});
+
+test('auto transition: a failed fix version write stops before the QA write and the transition; never re-POSTed unchanged', async () => {
+  const restore = silence();
+  try {
+    const state = readinessState();
+    const updateIssueFn = vi.fn().mockRejectedValue(new Error('Jira 400: version 1.2 does not exist'));
+    const transitionCardFn = vi.fn();
+    await autoRun(state, rulesConfig(), { updateIssueFn, transitionCardFn });
+    expect(updateIssueFn).toHaveBeenCalledOnce();
+    expect(transitionCardFn).not.toHaveBeenCalled();
+    expect(state.autoTransitioned!['PROJ-1@o/r#1']).toMatchObject({ ok: false, error: 'could not set fix version 1.2: Jira 400: version 1.2 does not exist' });
+    expect(state.autoTransitioned!['PROJ-1@o/r#1']!.wrote).toBeUndefined();
+    await autoRun(state, rulesConfig(), { updateIssueFn, transitionCardFn });
+    expect(updateIssueFn).toHaveBeenCalledOnce();
+  } finally { restore(); }
+});
+
+test('auto transition: fix version set, then the QA write fails -> blocked, partial write kept, retried only once QA is added by hand', async () => {
+  const restore = silence();
+  try {
+    const state = readinessState();
+    const updateIssueFn = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('Jira 500: boom'));
+    const transitionCardFn = vi.fn().mockResolvedValue({ transitionedTo: 'In Test' });
+    const r1 = await autoRun(state, rulesConfig(), { updateIssueFn, transitionCardFn });
+    expect(r1).toEqual({ attempted: 1, succeeded: 0, failed: 1 });
+    expect(transitionCardFn).not.toHaveBeenCalled();
+    expect(state.autoTransitioned!['PROJ-1@o/r#1']).toMatchObject({ ok: false, error: 'could not set QA instructions: Jira 500: boom', wrote: ['fix version 1.2'] });
+    // The next refresh sees the fix version that did land: same inputs as the
+    // block left them, so no retry (the failing QA write is not re-POSTed).
+    state.lastCards = [lastCard({ fixVersions: ['1.2'] })];
+    expect((await autoRun(state, rulesConfig(), { updateIssueFn, transitionCardFn })).attempted).toBe(0);
+    expect(updateIssueFn).toHaveBeenCalledTimes(2);
+    // QA block added by hand: retried, nothing left to write, transitioned.
+    state.lastCards = [lastCard({ fixVersions: ['1.2'], description: 'QA instructions: by hand' })];
+    const r3 = await autoRun(state, rulesConfig(), { updateIssueFn, transitionCardFn, getIssueStatusFn: liveStatus() });
+    expect(r3).toEqual({ attempted: 1, succeeded: 1, failed: 0 });
+    expect(updateIssueFn).toHaveBeenCalledTimes(2);
+  } finally { restore(); }
+});
+
+test('auto transition: readiness is decided from the live card, not the snapshot', async () => {
+  const restore = silence();
+  try {
+    // Snapshot says nothing is set; Jira already has both.
+    const updateIssueFn = vi.fn();
+    const result = await autoRun(readinessState(), rulesConfig({ fixVersionByBaseBranch: {} }), { updateIssueFn, getIssueStatusFn: liveStatus() });
+    expect(result.succeeded).toBe(1);
+    expect(updateIssueFn).not.toHaveBeenCalled();
+  } finally { restore(); }
+});
+
+test('auto transition: readiness never writes when the write gate is closed or in demo mode', async () => {
+  for (const config of [{ ...rulesConfig(), writeEnabled: false }, { ...rulesConfig(), demo: true }, { ...rulesConfig(), autoTransitionMerged: false }]) {
+    const updateIssueFn = vi.fn();
+    const getIssueStatusFn = bare();
+    const result = await autoRun(readinessState(), config, { updateIssueFn, getIssueStatusFn });
+    expect(result).toEqual({ attempted: 0, succeeded: 0, failed: 0 });
+    expect(getIssueStatusFn).not.toHaveBeenCalled();
+    expect(updateIssueFn).not.toHaveBeenCalled();
+  }
+});
+
+test('planReadiness matches between the live read and lastCards for an unchanged card', () => {
+  const rules = rulesConfig().autoTransition!;
+  const doc = { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Body' }] }] };
+  const fromLive = planReadiness({ labels: [], fixVersions: [], description: adfToText(doc).trim() }, PR1, rules);
+  expect(fromLive).toEqual({ multiPr: false, fixVersion: '1.2', qa: 'QA instructions\n\nClick login twice.\n\nPR: https://gh/o/r/pull/1', error: null });
+  expect(planReadiness(lastCard({ description: 'Body', labels: undefined }), PR1, rules)).toEqual(fromLive);
+});
+
+test('auto transition outcomes reach the board: blocked and multi-PR while unmoved, then an ackable FYI once In Test', async () => {
+  const { buildSnapshot } = await import('./refresh.ts');
+  const cfg = { ...rulesConfig(), github: { ...baseAutoConfig.github, repos: ['o/r'] } };
+  // Recent: merges older than the card-state retention window never flag.
+  const mergedAt = new Date(Date.now() - 86_400_000).toISOString();
+  const prs = [{ ...PR1, createdAt: mergedAt, updatedAt: mergedAt, mergedAt }];
+  const snap = (state: State, status: string) => buildSnapshot({ cards: [lastCard({ status, description: 'QA instructions: x', fixVersions: ['1.2'] })], prs, state, config: cfg, errors: {} });
+  const queue = (state: State, status: string) => (state.snapshot = snap(state, status)).queue.filter(e => e.key === 'PROJ-1').map(e => [e.reason, e.title, e.detail]);
+
+  const state = emptyState();
+  state.autoTransitioned = { 'PROJ-1@o/r#1': { at: 'T', ok: false, error: 'could not set QA instructions: Jira 500', retryKey: 'k' } };
+  expect(queue(state, 'In Progress')).toContainEqual(['auto_transition_blocked', 'PROJ-1 not moved to In Test: needs a decision', 'could not set QA instructions: Jira 500']);
+  state.autoTransitioned = { 'PROJ-1@o/r#1': { at: 'T', ok: false, multiPr: true, error: 'labelled multi-pr', retryKey: 'k' } };
+  expect(queue(state, 'In Progress')).toContainEqual(['merged_multi_pr', 'PR merged on PROJ-1, other PRs still open?', null]);
+  // A skip (a human moved it first) asks for nothing.
+  state.autoTransitioned = { 'PROJ-1@o/r#1': { at: 'T', ok: false, skipped: true, error: 'status changed' } };
+  expect(queue(state, 'In Progress').map(e => e[0])).toEqual(['merged_not_in_test']);
+
+  state.autoTransitioned = { 'PROJ-1@o/r#1': { at: 'T', ok: true, from: 'Code Review', to: 'In Test', pr: 'o/r#1', wrote: ['fix version 1.2'] } };
+  expect(queue(state, 'In Test')).toEqual([['auto_transitioned', 'Moved PROJ-1 to In Test after o/r#1 merged', 'Also set: fix version 1.2']]);
+  // Dismissed with an ack; stays dismissed on the next refresh.
+  const { applyAction } = await import('./actions.ts');
+  expect(applyAction({ state, config: cfg, type: 'ack', key: 'PROJ-1', reason: 'auto_transitioned' })).toMatchObject({ ok: true });
+  expect(state.snapshot!.queue.filter(e => e.key === 'PROJ-1')).toEqual([]);
+  expect(queue(state, 'In Test')).toEqual([]);
+  // Gone once the card leaves In Test.
+  state.cards['PROJ-1']!.ackedReasons = null;
+  expect(queue(state, 'In Progress').map(e => e[0])).not.toContain('auto_transitioned');
+});
+
+// --- PR #182 review fixes ---
+
+const kStatuses = { todo: 'To Do', inTest: 'In Test', done: 'Done' };
+const kCard = (o: Partial<Card> = {}): Card => lastCard({ key: 'P-1', description: 'QA instructions', fixVersions: ['1'], ...o });
+const kPr = (o: Partial<Pr> = {}): Pr => ({ ...PR1, mergedAt: '2026-07-01T00:00:00Z', ...o });
+const kCs = () => ({ lastSeenPr: '2026-07-01T00:00:00Z', lastSeenJira: '2026-07-01T00:00:00Z', override: null, overrideAt: null } as CardState);
+const classify = (card: Card, pr: Pr, cs: CardState, autoTransition: AutoTransitionRecord) =>
+  classifyCard({ card, pr, cs, statuses: kStatuses, username: 'john', now: '2026-07-10T00:00:00Z', autoTransition }).attention;
+
+test('review item 1: a POSTed move that read back outside pre-test still asks for a decision, until the card reaches In Test', () => {
+  // Reviewer probe P3: post-function landed it in Ready for Release.
+  const rec: AutoTransitionRecord = { at: 'T', ok: false, error: 'transitioned, but Jira reads the status back as Ready for Release', from: 'In Progress', to: 'Ready for Release', pr: 'o/r#1' };
+  const cs = kCs();
+  for (const status of ['Ready for Release', 'Blocked', 'In Progress']) {
+    expect(classify(kCard({ status }), kPr(), cs, rec), status).toContain('auto_transition_blocked');
+  }
+  // Once it is seen In Test the decision is moot, also after a later QA bounce.
+  expect(classify(kCard({ status: 'In Test' }), kPr(), cs, rec)).not.toContain('auto_transition_blocked');
+  expect(classify(kCard({ status: 'In Progress' }), kPr(), cs, rec)).not.toContain('auto_transition_blocked');
+  // A pending read-back asks for nothing yet.
+  expect(classify(kCard({ status: 'Ready for Release' }), kPr(), kCs(), { at: 'T', ok: false, readBackPending: true, from: 'In Progress', pr: 'o/r#1' })).toEqual([]);
+});
+
+test('review item 1: a failed read-back GET is not a failure; the next tick reads back once more and settles', async () => {
+  const restore = silence();
+  try {
+    for (const [second, want] of [
+      [Promise.resolve({ status: 'In Test', statusCategory: 'indeterminate' }), { ok: true, from: 'In Progress', to: 'In Test', pr: 'o/r#1' }],
+      [Promise.reject(new Error('Jira 503')), { ok: false, error: 'transitioned, but the status could not be read back', from: 'In Progress', pr: 'o/r#1' }],
+    ] as const) {
+      const state = readinessState({ fixVersions: ['1'], description: 'QA instructions' });
+      const transitionCardFn = vi.fn().mockResolvedValue({ transitionedTo: 'In Test' });
+      const pre = liveStatus();
+      const getIssueStatusFn = vi.fn((cfg: JiraConfig, key: string, withChanges = true) => withChanges ? pre(cfg, key) : Promise.reject(new Error('Jira 502')));
+      const r1 = await autoRun(state, rulesConfig(), { transitionCardFn, getIssueStatusFn });
+      expect(r1).toEqual({ attempted: 1, succeeded: 0, failed: 0 });
+      expect(state.autoTransitioned!['PROJ-1@o/r#1']).toMatchObject({ ok: false, readBackPending: true, from: 'In Progress', pr: 'o/r#1' });
+      // Next tick: the card has left the candidates (it moved), but the read-back still settles.
+      state.snapshot!.groups = [];
+      const readBack = vi.fn((_c: JiraConfig, _k: string, _w?: boolean) => second as Promise<LiveStatus>);
+      await autoRun(state, rulesConfig(), { transitionCardFn, getIssueStatusFn: readBack });
+      expect(readBack).toHaveBeenCalledWith(baseAutoConfig.jira, 'PROJ-1'); // with the changelog
+      expect(state.autoTransitioned!['PROJ-1@o/r#1']).toEqual({ at: 'T', ...want });
+      expect(transitionCardFn).toHaveBeenCalledOnce();
+      // Settled: no third read.
+      await autoRun(state, rulesConfig(), { transitionCardFn, getIssueStatusFn: readBack });
+      expect(readBack).toHaveBeenCalledOnce();
+    }
+  } finally { restore(); }
+});
+
+test('review item 2: acks on merged_multi_pr / auto_transition_blocked hold for one event only', () => {
+  // Reviewer probe P2: a second PR merges on a multi-PR card.
+  const cs = kCs();
+  const multi = (number: number): AutoTransitionRecord => ({ at: `T${number}`, ok: false, error: 'labelled multi-pr', multiPr: true, retryKey: `k${number}` });
+  const card = kCard({ labels: ['multi-pr'] });
+  expect(classify(card, kPr(), cs, multi(1))).toContain('merged_multi_pr');
+  cs.ackedReasons = ['merged_multi_pr'];
+  expect(classify(card, kPr(), cs, { ...multi(1), at: 'T9' })).not.toContain('merged_multi_pr'); // same event, still muted
+  expect(classify(card, kPr({ number: 2, mergedAt: '2026-07-05T00:00:00Z' }), cs, multi(2))).toContain('merged_multi_pr');
+  // A retry that fails differently re-raises; failing the same way does not.
+  const cs2 = kCs();
+  const blocked = (error: string): AutoTransitionRecord => ({ at: 'T', ok: false, error, retryKey: 'k' });
+  expect(classify(kCard(), kPr(), cs2, blocked('no fix version'))).toContain('auto_transition_blocked');
+  cs2.ackedReasons = ['auto_transition_blocked', 'merged_not_in_test'];
+  expect(classify(kCard(), kPr(), cs2, blocked('no fix version'))).not.toContain('auto_transition_blocked');
+  const again = classify(kCard(), kPr(), cs2, blocked('could not set QA instructions: Jira 500'));
+  expect(again).toContain('auto_transition_blocked');
+  expect(again).not.toContain('merged_not_in_test'); // other acks untouched
+});
+
+test('review item 3: the auto_transitioned FYI does not come back after a QA bounce and a human move back', () => {
+  // Reviewer probe P1.
+  const rec: AutoTransitionRecord = { at: '2026-07-08T01:00:00Z', ok: true, from: 'In Progress', to: 'In Test', pr: 'o/r#1' };
+  const cs = kCs();
+  expect(classify(kCard({ status: 'In Test' }), kPr(), cs, rec)).toContain('auto_transitioned');
+  cs.ackedReasons = ['auto_transitioned'];
+  expect(classify(kCard({ status: 'In Test' }), kPr(), cs, rec)).not.toContain('auto_transitioned');
+  classify(kCard({ status: 'In Progress' }), kPr(), cs, rec);
+  expect(classify(kCard({ status: 'In Test' }), kPr(), cs, rec)).not.toContain('auto_transitioned');
+  // Not yet seen In Test (stale snapshot before the move landed): it is not expired.
+  const fresh: AutoTransitionRecord = { at: rec.at, ok: true, from: 'In Progress', to: 'In Test', pr: 'o/r#1' };
+  classify(kCard({ status: 'In Progress' }), kPr(), kCs(), fresh);
+  expect(classify(kCard({ status: 'In Test' }), kPr(), kCs(), fresh)).toContain('auto_transitioned');
+});
+
+test('review item 5: a failed readiness write retries at most once a UTC day', async () => {
+  const restore = silence();
+  try {
+    const state = readinessState();
+    const updateIssueFn = vi.fn().mockRejectedValue(new Error('Jira 503: unavailable'));
+    const at = (t: string) => () => t;
+    await autoRun(state, rulesConfig(), { updateIssueFn, now: at('2026-07-01T09:00:00.000Z') });
+    expect(state.autoTransitioned!['PROJ-1@o/r#1']).toMatchObject({ writeFailed: true });
+    expect((await autoRun(state, rulesConfig(), { updateIssueFn, now: at('2026-07-01T23:59:00.000Z') })).attempted).toBe(0);
+    expect(updateIssueFn).toHaveBeenCalledOnce();
+    // Next day: one retry, which now succeeds.
+    updateIssueFn.mockResolvedValue(undefined);
+    const r = await autoRun(state, rulesConfig(), { updateIssueFn, now: at('2026-07-02T00:01:00.000Z') });
+    expect(r).toEqual({ attempted: 1, succeeded: 1, failed: 0 });
+    // Readiness (non-write) blocks get no daily retry.
+    const blocked = readinessState({}, { baseBranch: 'develop' });
+    await autoRun(blocked, rulesConfig(), { now: at('2026-07-01T09:00:00.000Z') });
+    expect((await autoRun(blocked, rulesConfig(), { now: at('2026-07-09T09:00:00.000Z') })).attempted).toBe(0);
+  } finally { restore(); }
+});
+
+test('review item 6: no auto-transition items with the flag off, and none for pre-#175 ledger records', async () => {
+  const { buildSnapshot } = await import('./refresh.ts');
+  const mergedAt = new Date(Date.now() - 86_400_000).toISOString();
+  const prs = [{ ...PR1, createdAt: mergedAt, updatedAt: mergedAt, mergedAt }];
+  const reasons = (config: Config, status: string, rec: AutoTransitionRecord) => {
+    const state = emptyState();
+    state.autoTransitioned = { 'PROJ-1@o/r#1': rec };
+    return buildSnapshot({ cards: [lastCard({ status, description: 'QA instructions: x', fixVersions: ['1.2'] })], prs, state, config: { ...config, github: { ...baseAutoConfig.github, repos: ['o/r'] } }, errors: {} })
+      .queue.map(e => e.reason);
+  };
+  const off = { ...rulesConfig(), autoTransitionMerged: false };
+  expect(reasons(off, 'In Progress', { at: 'T', ok: false, error: 'x', retryKey: 'k' })).not.toContain('auto_transition_blocked');
+  expect(reasons(off, 'In Progress', { at: 'T', ok: false, multiPr: true, error: 'x', retryKey: 'k' })).not.toContain('merged_multi_pr');
+  expect(reasons(off, 'In Test', { at: 'T', ok: true, from: 'In Progress', to: 'In Test', pr: 'o/r#1' })).not.toContain('auto_transitioned');
+  expect(reasons(rulesConfig(), 'In Test', { at: 'T', ok: true })).not.toContain('auto_transitioned');
+  expect(reasons(rulesConfig(), 'In Test', { at: 'T', ok: true, from: 'In Progress', to: 'In Test', pr: 'o/r#1' })).toContain('auto_transitioned');
+});
+
+test('review item 7: an empty-rendering qaTemplate is named in the error', () => {
+  // Reviewer probe P5.
+  const rules = { multiPrLabel: 'multi-pr', fixVersionByBaseBranch: {}, qaTemplate: '{prBody}' };
+  const r = planReadiness({ labels: [], fixVersions: ['1'], description: '' }, { title: 't', url: 'u', body: '' }, rules);
+  expect(r.error).toBe('no QA instructions: autoTransition.qaTemplate rendered empty for this PR');
+});
+
+test('review item 8: the QA block is capped so a huge PR body cannot 400 the description write', () => {
+  const block = qaBlock(undefined, { ...PR1, body: 'x'.repeat(50_000) })!;
+  expect(block.length).toBeLessThan(QA_BLOCK_MAX + 200);
+  expect(block.endsWith('... see https://gh/o/r/pull/1')).toBe(true);
+  expect(hasQaInstructions(block)).toBe(true);
+  expect(qaBlock(undefined, PR1)).not.toContain('... see');
+});
+
+// --- PR #182 review round 2 ---
+
+test('review r2 item 1: a pending read-back counts the move once the card reached In Test, even if it has moved on since', async () => {
+  const restore = silence();
+  try {
+    const pending = async () => {
+      const state = readinessState({ fixVersions: ['1'], description: 'QA instructions' });
+      const pre = liveStatus();
+      const getIssueStatusFn = vi.fn((cfg: JiraConfig, key: string, withChanges = true) => withChanges ? pre(cfg, key) : Promise.reject(new Error('Jira 502')));
+      await autoRun(state, rulesConfig(), { getIssueStatusFn, now: () => '2026-07-01T10:00:00.000Z' });
+      state.snapshot!.groups = [];
+      return state;
+    };
+    const id = 'PROJ-1@o/r#1';
+    // Reviewer probe A: the board saw it In Test, then a tester moved it to QA Passed.
+    const a = await pending();
+    expect(a.autoTransitioned![id]).toMatchObject({ readBackPending: true, at: '2026-07-01T10:00:00.000Z' });
+    const cs = kCs();
+    classify(kCard({ status: 'In Test' }), kPr(), cs, a.autoTransitioned![id]!);
+    await autoRun(a, rulesConfig(), { getIssueStatusFn: vi.fn().mockResolvedValue({ status: 'QA Passed', statusCategory: 'indeterminate' }) });
+    expect(a.autoTransitioned![id]).toMatchObject({ ok: true, to: 'In Test', seenInTest: true });
+    expect(classify(kCard({ status: 'QA Passed' }), kPr(), cs, a.autoTransitioned![id]!)).toEqual([]);
+    // Not seen by the board, but the changelog has it entering In Test (Jira clock a little behind).
+    const b = await pending();
+    await autoRun(b, rulesConfig(), { getIssueStatusFn: vi.fn().mockResolvedValue({ status: 'QA Passed', statusCategory: 'indeterminate', statusChanges: [
+      { to: 'In Test', at: '2026-07-01T09:59:30.000+0000' }, { to: 'QA Passed', at: '2026-07-01T10:01:00.000+0000' },
+    ] }) });
+    expect(b.autoTransitioned![id]).toMatchObject({ ok: true, to: 'In Test' });
+    // An In Test entry well before the POST is not this move.
+    const c = await pending();
+    await autoRun(c, rulesConfig(), { getIssueStatusFn: vi.fn().mockResolvedValue({ status: 'Ready for Release', statusCategory: 'indeterminate', statusChanges: [
+      { to: 'In Test', at: '2026-06-20T09:00:00.000+0000' },
+    ] }) });
+    expect(c.autoTransitioned![id]).toMatchObject({ ok: false, error: 'transitioned, but Jira reads the status back as Ready for Release' });
+    // Seen In Test and the second read fails too: still a success.
+    const d = await pending();
+    classify(kCard({ status: 'In Test' }), kPr(), kCs(), d.autoTransitioned![id]!);
+    await autoRun(d, rulesConfig(), { getIssueStatusFn: vi.fn().mockRejectedValue(new Error('Jira 502')) });
+    expect(d.autoTransitioned![id]).toMatchObject({ ok: true, to: 'In Test' });
+  } finally { restore(); }
+});
+
+test('review r2 item 2: the QA block cap never splits a surrogate pair', () => {
+  // Reviewer probe B.
+  for (const pad of ['a', 'ab']) {
+    const block = qaBlock(undefined, { ...PR1, body: pad + '\u{1F600}'.repeat(6000) })!;
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(block), pad).toBe(false);
+    expect(block.length).toBeLessThanOrEqual(QA_BLOCK_MAX);
+  }
+});
+
+test('review r2 item 3: the QA block fits what the existing description leaves; too little room blocks', () => {
+  const rules = rulesConfig().autoTransition!;
+  const big = { ...PR1, body: 'x'.repeat(20_000) };
+  const plan = planReadiness({ labels: [], fixVersions: ['1'], description: 'd'.repeat(25_000) }, big, rules);
+  expect(plan.error).toBeNull();
+  expect(plan.qa!.length).toBeLessThanOrEqual(DESCRIPTION_MAX - 25_000);
+  expect(plan.qa!.endsWith('... see https://gh/o/r/pull/1')).toBe(true);
+  expect(hasQaInstructions(plan.qa!)).toBe(true);
+  const full = planReadiness({ labels: [], fixVersions: ['1'], description: 'd'.repeat(DESCRIPTION_MAX - 10) }, big, rules);
+  expect(full).toMatchObject({ qa: null, error: 'no QA instructions: description too long to append QA instructions' });
+});
+
+test('review r2 item 5: the auto_transitioned FYI expires after a week', () => {
+  const rec = (at: string): AutoTransitionRecord => ({ at, ok: true, from: 'In Progress', to: 'In Test', pr: 'o/r#1' });
+  expect(classify(kCard({ status: 'In Test' }), kPr(), kCs(), rec('2026-07-04T00:00:00Z'))).toContain('auto_transitioned');
+  expect(classify(kCard({ status: 'In Test' }), kPr(), kCs(), rec('2026-07-02T23:00:00Z'))).not.toContain('auto_transitioned');
+});
+
+test('review r2 item 6: an ack survives a retry that fails the same way with a different Jira response body', () => {
+  expect(failureKind('could not set fix version 1.2: Jira 500: {"traceId":"a1"}')).toBe('could not set fix version 1.2');
+  expect(failureKind('no fix version: base branch x is not in y; no QA instructions: no template')).toBe('no fix version; no QA instructions');
+  const cs = kCs();
+  const rec = (error: string): AutoTransitionRecord => ({ at: 'T', ok: false, error, retryKey: 'k', writeFailed: true });
+  expect(classify(kCard(), kPr(), cs, rec('could not set QA instructions: Jira 500: {"traceId":"a1"}'))).toContain('auto_transition_blocked');
+  cs.ackedReasons = ['auto_transition_blocked'];
+  expect(classify(kCard(), kPr(), cs, rec('could not set QA instructions: Jira 500: {"traceId":"b2"}'))).not.toContain('auto_transition_blocked');
+  expect(classify(kCard(), kPr(), cs, rec('could not set fix version 1.2: Jira 400: no such version'))).toContain('auto_transition_blocked');
 });

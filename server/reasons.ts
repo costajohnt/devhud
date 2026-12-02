@@ -20,6 +20,10 @@ export const REASONS = {
   ready_to_merge: { priority: 3, stateful: true, prSource: true },
   missing_qa_instructions: { priority: 3, stateful: true, prSource: false },
   missing_fix_version: { priority: 3, stateful: true, prSource: false },
+  // Auto-transition outcomes (#175): a decision, then an FYI.
+  merged_multi_pr: { priority: 2, stateful: true, prSource: false },
+  auto_transition_blocked: { priority: 2, stateful: true, prSource: false },
+  auto_transitioned: { priority: 3, stateful: true, prSource: false },
 } as const satisfies Record<string, { priority: 1 | 2 | 3; stateful: boolean; prSource: boolean }>;
 
 export type Reason = keyof typeof REASONS;
