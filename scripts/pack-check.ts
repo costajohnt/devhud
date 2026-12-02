@@ -47,7 +47,8 @@ try {
     jira: { projectKey: 'DEMO', accountId: 'demo' }, github: { org: 'acme', username: 'demo', repos: ['webapp'] }, demo: true, port,
   }));
   assert.match(sh(bin('devhud'), ['refresh'], env), /In Progress \(\d+\):/);
-  assert.match(sh(bin('devhud'), ['todo'], env), /TODO \(\d+\)/);
+  assert.match(sh(bin('devhud'), ['attention'], env), /Needs Attention \(\d+\)/);
+  assert.match(sh(bin('devhud'), ['todo'], env), /Needs Attention \(\d+\)/); // deprecated alias (#172)
 
   // The server: serves the built SPA and the API from the installed package.
   const server = spawn(bin('devhud'), ['serve'], { env: { ...process.env, ...env }, stdio: 'ignore' });
@@ -95,7 +96,7 @@ try {
     mcp.kill();
   }
 
-  console.log(`pack-check ok: ${tarball} installs; devhud --help/init hint/refresh/todo/serve and devhud-mcp all run`);
+  console.log(`pack-check ok: ${tarball} installs; devhud --help/init hint/refresh/attention/todo/serve and devhud-mcp all run`);
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }
