@@ -129,7 +129,7 @@ export interface SseClient {
 // than SSE_MAX_BUFFERED_BYTES is destroyed and dropped instead of queued
 // another snapshot. Deliberately not "drop if write() returned false last
 // time": a snapshot over the 16 KB highWaterMark makes write() return false
-// even for a healthy tab, and back-to-back broadcasts (ack then move, an
+// even for a healthy tab, and back-to-back broadcasts (two acks, an
 // action right after a refresh) land within milliseconds. Nothing is lost
 // by dropping: EventSource / useData()'s backoff reconnects, and
 // /api/events sends the current snapshot on connect.
@@ -345,20 +345,20 @@ export function createServer({ config, statePath, webDist, configPath, refreshFn
           const be = bodyError(e);
           return send(be.status, { error: be.error });
         }
-        const { type, key, bucket, reason } = body as { type?: string; key?: unknown; bucket?: string; reason?: unknown };
-        const result = applyAction({ state, config, type: type ?? '', key, bucket, reason });
+        const { type, key, reason } = body as { type?: string; key?: unknown; reason?: unknown };
+        const result = applyAction({ state, config, type: type ?? '', key, reason });
         if ('error' in result) return send(result.status ?? 400, { error: result.error });
         try {
           saveState(statePath, state);
         } catch (e) {
           // applyAction already mutated the in-memory board, so memory and
           // disk now diverge: the served snapshot shows the action applied,
-          // but a restart silently reverts it (ack/move bounce back). Name
+          // but a restart silently reverts it (acks come back). Name
           // that explicitly instead of dying in the generic handler catch.
           console.error(`devhud: action ${type} on ${String(key)} applied in memory but saveState failed — memory and disk have diverged:`, e);
           return send(500, { error: 'action applied but could not be saved; it will revert on restart' });
         }
-        // Actions (drag overrides, dismissals) mutate the snapshot in place;
+        // Actions (dismissals) mutate the snapshot in place;
         // push so every other tab reflects the change immediately. After the
         // save: other tabs shouldn't see a change that will revert on restart.
         if (state.snapshot) broadcast(state.snapshot, { force: true });
@@ -449,8 +449,8 @@ export function createServer({ config, statePath, webDist, configPath, refreshFn
     try {
       let snapshot = await refreshFn({ config, state });
       // Auto-transition merged cards if configured, BEFORE the save and the
-      // broadcast (M5): broadcasting first showed a just-moved card in Needs
-      // Attention (and notified hidden tabs about it) for a whole interval.
+      // broadcast (M5): broadcasting first showed a just-merged card still
+      // flagged (and notified hidden tabs about it) for a whole interval.
       // Direct transitionCard() calls (not performWrite) avoid one refresh
       // per card; instead, if anything moved, one more refresh picks up the
       // new statuses so the save and broadcast below reflect them. Per-card

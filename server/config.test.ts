@@ -432,3 +432,19 @@ test('jira.baseUrl must be https (Basic auth would go over cleartext); demo mode
   writeFileSync(demo, JSON.stringify({ ...base, demo: true, jira: { projectKey: 'PROJ', accountId: 'id' } }));
   expect(loadConfig(demo).demo).toBe(true);
 });
+
+test('jira.statusOrder passes through when a list of names, and is rejected otherwise', () => {
+  const jira = { baseUrl: 'https://x.atlassian.net', email: 'a@b.c', apiToken: 't', projectKey: 'PROJ', accountId: 'id' };
+  const github = { org: 'o', repos: ['r'], username: 'u' };
+  const ok = join(dir, 'order-ok.json');
+  writeFileSync(ok, JSON.stringify({ jira: { ...jira, statusOrder: ['In Test', 'New'] }, github }));
+  expect(loadConfig(ok).jira.statusOrder).toEqual(['In Test', 'New']);
+  const none = join(dir, 'order-none.json');
+  writeFileSync(none, JSON.stringify({ jira, github }));
+  expect(loadConfig(none).jira.statusOrder).toBeUndefined();
+  for (const [i, bad] of ['New', [1], ['  '], null].entries()) {
+    const p = join(dir, `order-bad-${i}.json`);
+    writeFileSync(p, JSON.stringify({ jira: { ...jira, statusOrder: bad }, github }));
+    expect(() => loadConfig(p)).toThrow(/invalid "jira.statusOrder"/);
+  }
+});

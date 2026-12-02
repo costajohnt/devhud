@@ -19,11 +19,11 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
   };
 }
 
-function needsAttentionItem(overrides: Partial<Item> = {}): Item {
+function boardItem(overrides: Partial<Item> = {}): Item {
   return {
-    key: 'P-1', summary: '', jiraStatus: 'open', jiraUrl: '', bucket: 'needs_attention',
+    key: 'P-1', summary: '', jiraStatus: 'open', jiraUrl: '',
     attention: ['ci_failing'], newComments: [], comments: [], pr: null,
-    createdAt: null, updatedAt: null, daysSinceActivity: null, pinned: false, pinnedAt: null,
+    createdAt: null, updatedAt: null, daysSinceActivity: null,
     ...overrides,
   };
 }
@@ -31,8 +31,7 @@ function needsAttentionItem(overrides: Partial<Item> = {}): Item {
 function makeSnapshot(overrides: Partial<Snapshot> = {}): Snapshot {
   return {
     updatedAt: 'x', errors: { jira: null, github: null }, queue: [], reviewRequests: [],
-    buckets: { needs_attention: [], in_progress: [], self_review: [], waiting_review: [], mergeable: [], qa_ready: [], in_qa: [] },
-    todo: [], blocked: [], filed: [], unlinkedPrs: [],
+    groups: [], filed: [], unlinkedPrs: [],
     doneCards: [], doneTotal: 0, newlyDone: [], recentActivity: [],
     prLog: [],
     ...overrides,
@@ -57,14 +56,14 @@ function requestWithHost(port: number, path: string, host: string, method: 'GET'
 }
 const postWithHost = (port: number, path: string, host: string) => requestWithHost(port, path, host, 'POST');
 
-// Spins up a full server (temp state.json seeded with one needs_attention
+// Spins up a full server (temp state.json seeded with one flagged
 // card, temp config.json matching writeEnabled: false/demo: false, temp
 // webDist with a stub index.html) and returns everything a test needs.
 // Pulled out of what used to be a single `beforeAll` so every test gets its
 // own fresh server+state instead of ~20 tests sharing one mutable instance
-// across the whole file — the old version's later tests (ack keeps
-// override, sequential POSTs, the unknown-key no-op, ...) implicitly
-// depended on exactly which bucket card 'P-1' had been left in by whichever
+// across the whole file — the old version's later tests (sequential POSTs,
+// the unknown-key no-op, ...) implicitly depended on exactly which state
+// card 'P-1' had been left in by whichever
 // test ran before them, which only worked because vitest happens to run a
 // file's tests in declaration order by default. Nothing here changed
 // behaviorally; this is purely an isolation fix.
@@ -79,7 +78,7 @@ async function startServer({ writeEnabled = false, refreshFn }: {
   writeFileSync(join(webDist, 'index.html'), '<html>app</html>');
   const state = emptyState();
   state.snapshot = makeSnapshot({
-    buckets: { needs_attention: [needsAttentionItem()], in_progress: [], self_review: [], waiting_review: [], mergeable: [], qa_ready: [], in_qa: [] },
+    groups: [{ status: 'open', items: [boardItem()] }],
     prLog: [{ id: 'o/r#9', repo: 'o/r', openedAt: null, mergedAt: null, closedAt: '2026-01-01T00:00:00Z' }],
   });
   saveState(statePath, state);
@@ -115,7 +114,7 @@ afterEach(() => { vi.useRealTimers(); });
 
 test('GET /api/data returns snapshot', async () => {
   const d = await (await fetch(`${base}/api/data`)).json();
-  expect(d.buckets.needs_attention[0].key).toBe('P-1');
+  expect(d.groups[0].items[0].key).toBe('P-1');
 });
 
 test('GET /api/data carries prLog through unchanged', async () => {
@@ -128,14 +127,17 @@ test('POST /api/action ack clears attention and persists lastSeen', async () => 
     body: JSON.stringify({ type: 'ack', key: 'P-1' }) });
   expect(res.status).toBe(200);
   const d = await (await fetch(`${base}/api/data`)).json();
-  const item = Object.values(d.buckets).flat().find((i): i is Item => (i as Item).key === 'P-1');
+  const item = (d.groups as Snapshot['groups']).flatMap(g => g.items).find((i): i is Item => i.key === 'P-1');
   expect(item!.attention).toEqual([]);
 });
 
-test('POST /api/action move to needs_attention rejected', async () => {
-  const res = await fetch(`${base}/api/action`, { method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ type: 'move', key: 'P-1', bucket: 'needs_attention' }) });
-  expect(res.status).toBe(400);
+// Pins went with the bucket board (#171).
+test('POST /api/action move and unpin are rejected', async () => {
+  for (const type of ['move', 'unpin']) {
+    const res = await fetch(`${base}/api/action`, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ type, key: 'P-1', bucket: 'in_qa' }) });
+    expect(res.status).toBe(400);
+  }
 });
 
 test('GET /api/action returns 404 JSON for wrong method/unknown path', async () => {
@@ -164,43 +166,28 @@ test('POST /api/action with invalid JSON returns 400', async () => {
   expect(d.error).toContain('invalid JSON body');
 });
 
-test('ack keeps override', async () => {
-  // Seed the override via the live API (not a raw disk write) so this
-  // exercises the same shared in-memory state the ack handler mutates.
-  const moveRes = await fetch(`${base}/api/action`, { method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ type: 'move', key: 'P-1', bucket: 'in_qa' }) });
-  expect(moveRes.status).toBe(200);
-  const { loadState: loadStateFn } = await import('./state.ts');
-  expect(loadStateFn(statePath).cards['P-1']!.override).toBe('in_qa');
-  const res = await fetch(`${base}/api/action`, { method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ type: 'ack', key: 'P-1' }) });
-  expect(res.status).toBe(200);
-  // Acking clears attention flags but does not undo a prior manual move.
-  expect(loadStateFn(statePath).cards['P-1']!.override).toBe('in_qa');
-});
-
 test('sequential POSTs both persist (no lost update)', async () => {
   const ack = await fetch(`${base}/api/action`, { method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ type: 'ack', key: 'P-1' }) });
   expect(ack.status).toBe(200);
-  const move = await fetch(`${base}/api/action`, { method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ type: 'move', key: 'P-1', bucket: 'in_qa' }) });
-  expect(move.status).toBe(200);
+  const other = await fetch(`${base}/api/action`, { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ type: 'ack', key: 'P-2' }) });
+  expect(other.status).toBe(200);
   const { loadState: loadStateFn } = await import('./state.ts');
   const state = loadStateFn(statePath);
-  expect(state.cards['P-1']!.lastSeenJira).not.toBeNull();
-  expect(state.cards['P-1']!.override).toBe('in_qa');
+  expect(state.cards['P-1']!.ackedReasons).toEqual(['ci_failing']);
+  expect(state.cards['P-2']!.lastSeenJira).not.toBeNull();
 });
 
 // A card that's no longer on the board (merged away, or never fetched) is a
 // valid target: cardState is created lazily and the horizon fields persist,
-// but there's no matching snapshot item to move, so this is a no-op on the
+// but there's no matching snapshot item to clear, so this is a no-op on the
 // visible board rather than a 400.
 test('POST /api/action on an unknown key is a no-op that still succeeds', async () => {
   const res = await fetch(`${base}/api/action`, { method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ type: 'ack', key: 'NOPE-404' }) });
   expect(res.status).toBe(200);
-  expect(await res.json()).toEqual({ ok: true, bucket: null });
+  expect(await res.json()).toEqual({ ok: true, jiraStatus: null });
   const { loadState: loadStateFn } = await import('./state.ts');
   expect(loadStateFn(statePath).cards['NOPE-404']!.lastSeenJira).not.toBeNull();
 });
@@ -311,7 +298,7 @@ test('POST /api/refresh in demo mode returns a populated snapshot over real HTTP
     const res = await fetch(`${demoBase}/api/refresh`, { method: 'POST', headers: { 'content-type': 'application/json' } });
     expect(res.status).toBe(200);
     const d = await res.json();
-    const boardCount = Object.values(d.buckets).flat().length;
+    const boardCount = (d.groups as Snapshot['groups']).flatMap(g => g.items).length;
     expect(boardCount).toBeGreaterThan(0);
     expect(d.errors).toEqual({ jira: null, github: null });
     // Persisted too, not just returned — a follow-up GET /api/data (a
@@ -414,7 +401,7 @@ test('POST /api/* with correct Content-Type and Host passes the guard (reaches n
 
 // True first boot: no refresh has ever run, so state.snapshot is still null
 // and GET /api/data must fall back to the documented placeholder shape
-// (empty buckets, zeroed counters) instead of returning null to the client.
+// (no groups, zeroed counters) instead of returning null to the client.
 // M4: the catch-all 500 must not leak runtime error details (e.g. an
 // absolute filesystem path from a readFileSync ENOENT) to the client — log
 // server-side, return a generic message.
@@ -451,7 +438,7 @@ test('GET /api/data returns the documented placeholder before any refresh has ru
     const freshBase = `http://127.0.0.1:${(freshServer.address() as AddressInfo).port}`;
     const d = await (await fetch(`${freshBase}/api/data`)).json();
     expect(d.updatedAt).toBeNull();
-    expect(d.buckets).toEqual({ needs_attention: [], in_progress: [], self_review: [], waiting_review: [], mergeable: [], qa_ready: [], in_qa: [] });
+    expect(d.groups).toEqual([]);
     expect(d.doneTotal).toBe(0);
   } finally {
     freshServer.close();
@@ -518,7 +505,7 @@ test('GET /api/events sends the current snapshot on connect', async () => {
   const events = await openEvents(base);
   try {
     const snap = await events.next();
-    expect(snap.buckets.needs_attention.map(i => i.key)).toEqual(['P-1']);
+    expect(snap.groups[0]!.items.map(i => i.key)).toEqual(['P-1']);
   } finally {
     events.close();
   }
@@ -530,12 +517,11 @@ test('POST /api/action broadcasts the updated snapshot to open event streams', a
     await events.next(); // connect event
     const res = await fetch(`${base}/api/action`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ type: 'move', key: 'P-1', bucket: 'in_qa' }),
+      body: JSON.stringify({ type: 'ack', key: 'P-1' }),
     });
     expect(res.status).toBe(200);
     const snap = await events.next();
-    expect(snap.buckets.in_qa.map(i => i.key)).toEqual(['P-1']);
-    expect(snap.buckets.needs_attention).toEqual([]);
+    expect(snap.groups[0]!.items[0]!.attention).toEqual([]);
   } finally {
     events.close();
   }
@@ -705,11 +691,11 @@ test('scheduled loop auto-transitions before broadcasting and re-refreshes on su
   const { server: loopServer, base: loopBase } = await startLoopServer(async ({ state: s }) => {
     calls++;
     order.push(`refresh${calls}`);
-    // First refresh still shows the card in Needs Attention; the re-refresh
+    // First refresh still shows the card flagged In Progress; the re-refresh
     // after the transition sees it In Test.
     const snap = calls === 1
-      ? makeSnapshot({ updatedAt: 't1', buckets: { ...makeSnapshot().buckets, needs_attention: [needsAttentionItem({ attention: ['merged_not_in_test'] })] } })
-      : makeSnapshot({ updatedAt: `t${calls}`, buckets: { ...makeSnapshot().buckets, qa_ready: [needsAttentionItem({ bucket: 'qa_ready', attention: [] })] } });
+      ? makeSnapshot({ updatedAt: 't1', groups: [{ status: 'In Progress', items: [boardItem({ jiraStatus: 'In Progress', attention: ['merged_not_in_test'] })] }] })
+      : makeSnapshot({ updatedAt: `t${calls}`, groups: [{ status: 'In Test', items: [boardItem({ jiraStatus: 'In Test', attention: [] })] }] });
     (s as { snapshot: Snapshot }).snapshot = snap;
     return snap;
   }, async () => {
@@ -723,8 +709,7 @@ test('scheduled loop auto-transitions before broadcasting and re-refreshes on su
     const first = await events.next();
     expect(order.slice(0, 3)).toEqual(['refresh1', 'auto', 'refresh2']);
     expect(first.updatedAt).toBe('t2');
-    expect(first.buckets.needs_attention).toHaveLength(0);
-    expect(first.buckets.qa_ready).toHaveLength(1);
+    expect(first.groups.map(g => g.status)).toEqual(['In Test']);
     events.close();
   } finally {
     await new Promise<void>((res, rej) => loopServer.close((e) => e ? rej(e) : res()));

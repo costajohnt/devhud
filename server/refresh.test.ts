@@ -4,7 +4,7 @@ import { emptyState, loadState } from './state.ts';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import type { Config, Card, Pr, FiledMeta } from './types.ts';
+import type { Config, Card, Pr, FiledMeta, Snapshot } from './types.ts';
 
 vi.mock('./jira.ts', () => ({
   fetchJiraCards: vi.fn(() => Promise.reject(new Error('jira down'))),
@@ -31,19 +31,39 @@ const card = (o: Partial<Card> = {}): Card => ({ key: 'PROJ-1', summary: 'S', st
 const pr = (o: Partial<Pr> = {}): Pr => ({ repo: 'o/r', number: 1, url: 'https://gh/o/r/pull/1', title: '', body: '',
   branch: 'PROJ-1-x', state: 'open', ciStatus: 'passing', reviewState: 'none', comments: [],
   createdAt: '2026-07-01T00:00:00Z', updatedAt: '2026-07-02T00:00:00Z', mergedAt: null, closedAt: null, ...o });
+// Every card on the board, and the keys per status group, in board order.
+const all = (p: Snapshot) => p.groups.flatMap(g => g.items);
+const keysByStatus = (p: Snapshot) => p.groups.map(g => [g.status, g.items.map(i => i.key)]);
 
-test('buckets a linked open card', () => {
+test('groups a linked open card under its Jira status', () => {
   const p = buildSnapshot({ cards: [card()], prs: [pr()], state: emptyState(), config, errors: {} });
-  expect(p.buckets.waiting_review[0]).toMatchObject({ key: 'PROJ-1', pr: { number: 1 } });
-  expect(p.todo).toEqual([]);
+  expect(p.groups).toHaveLength(1);
+  expect(p.groups[0]!.status).toBe('In Progress');
+  expect(p.groups[0]!.items[0]).toMatchObject({ key: 'PROJ-1', pr: { number: 1 } });
 });
 
-test('todo cards split out; a Done card with a merged PR lands in doneCards + celebration once, and still logs the PR', () => {
+// #171: one group per status, in the configured order (default when unset),
+// unlisted statuses after; To Do and Blocked cards included.
+test('groups follow jira.statusOrder, then the remaining statuses alphabetically', () => {
+  const cards = [
+    card({ key: 'PROJ-1', status: 'Code Review' }), card({ key: 'PROJ-2', status: 'In Progress' }),
+    card({ key: 'PROJ-3', status: 'Blocked' }), card({ key: 'PROJ-4', status: 'To Do', statusCategory: 'new' }),
+    card({ key: 'PROJ-5', status: 'Assigned', statusCategory: 'new' }), card({ key: 'PROJ-6', status: 'in progress' }),
+  ];
+  const p = buildSnapshot({ cards, prs: [], state: emptyState(), config, errors: {} });
+  expect(keysByStatus(p)).toEqual([
+    ['Assigned', ['PROJ-5']], ['In Progress', ['PROJ-2', 'PROJ-6']], ['Code Review', ['PROJ-1']], ['Blocked', ['PROJ-3']], ['To Do', ['PROJ-4']],
+  ]);
+  const custom = buildSnapshot({ cards, prs: [], state: emptyState(), config: { ...config, jira: { ...config.jira, statusOrder: ['Blocked', 'code review'] } }, errors: {} });
+  expect(custom.groups.map(g => g.status)).toEqual(['Blocked', 'Code Review', 'Assigned', 'In Progress', 'To Do']);
+});
+
+test('a To Do card is grouped; a Done card with a merged PR lands in doneCards + celebration once, and still logs the PR', () => {
   const state = emptyState();
   const cards = [card({ status: 'To Do', key: 'PROJ-2' }), card({ key: 'PROJ-3', status: 'Done' })];
   const prs = [pr({ branch: 'PROJ-3-x', state: 'merged', mergedAt: '2026-07-03T00:00:00Z' })];
   const p1 = buildSnapshot({ cards, prs, state, config, errors: {} });
-  expect(p1.todo[0]!.key).toBe('PROJ-2');
+  expect(keysByStatus(p1)).toEqual([['To Do', ['PROJ-2']]]);
   expect(p1.doneCards[0]!.key).toBe('PROJ-3');
   expect(p1.newlyDone).toEqual(['PROJ-3']);
   expect(p1.doneTotal).toBe(1);
@@ -55,39 +75,40 @@ test('todo cards split out; a Done card with a merged PR lands in doneCards + ce
   expect(p2.prLog).toEqual([{ id: 'o/r#1', repo: 'o/r', openedAt: '2026-07-01T00:00:00Z', mergedAt: '2026-07-03T00:00:00Z', closedAt: null }]); // no duplicate on re-run
 });
 
-test('canceled cards are excluded from every bucket, the todo list, blocked, and doneCards', () => {
+test('canceled cards are excluded from every group and doneCards', () => {
   const cards = [card({ key: 'PROJ-C', status: 'Canceled', statusCategory: 'done' })];
   const p = buildSnapshot({ cards, prs: [], state: emptyState(), config, errors: {} });
-  expect(Object.values(p.buckets).flat()).toHaveLength(0);
-  expect(p.todo).toHaveLength(0);
-  expect(p.blocked).toHaveLength(0);
+  expect(p.groups).toEqual([]);
   expect(p.doneCards).toHaveLength(0);
 });
 
-test('a Blocked card splits out of the board even with a linked PR or unseen comment', () => {
+// Blocked cards raised nothing before #171 and still don't: the queue must
+// not change with the board.
+test('a Blocked card is grouped without attention even with a red PR or unseen comment', () => {
   const cards = [card({ key: 'PROJ-B', status: 'Blocked', statusCategory: 'indeterminate',
     comments: [{ authorId: 'other', author: 'Someone', body: 'waiting', createdAt: '2026-07-09T00:00:00Z' }] })];
-  const p = buildSnapshot({ cards, prs: [pr({ branch: 'PROJ-B-x' })], state: emptyState(), config, errors: {} });
-  expect(p.blocked.map(t => t.key)).toEqual(['PROJ-B']);
-  expect(Object.values(p.buckets).flat()).toHaveLength(0);
-  expect(p.todo).toHaveLength(0);
+  const p = buildSnapshot({ cards, prs: [pr({ branch: 'PROJ-B-x', ciStatus: 'failing' })], state: emptyState(), config, errors: {} });
+  expect(keysByStatus(p)).toEqual([['Blocked', ['PROJ-B']]]);
+  expect(all(p)[0]).toMatchObject({ attention: [], newComments: [], pr: { number: 1 } });
+  expect(p.queue).toEqual([]);
 });
 
-test('routing off-board via Blocked forgets acked reasons like the other off-board routes', () => {
+test('a Blocked card forgets acked reasons like the other unclassified routes', () => {
   const state = emptyState();
-  state.cards['PROJ-B'] = { lastSeenPr: null, lastSeenJira: null, override: null, overrideAt: null, ackedReasons: ['ci_failing'] };
+  state.cards['PROJ-B'] = { lastSeenPr: null, lastSeenJira: null, ackedReasons: ['ci_failing'] };
   const cards = [card({ key: 'PROJ-B', status: 'Blocked', statusCategory: 'indeterminate' })];
   buildSnapshot({ cards, prs: [], state, config, errors: {} });
   expect(state.cards['PROJ-B']!.ackedReasons).toBeNull();
 });
 
-test('an assigned card in the To Do category routes to Todo, not Needs Attention', () => {
-  // Even with an unseen comment that would otherwise trip needs_attention.
+test('an assigned card in the To Do category is grouped without attention', () => {
+  // Even with an unseen comment that would otherwise raise new_jira_comments.
   const cards = [card({ key: 'PROJ-A', status: 'Assigned', statusCategory: 'new',
     comments: [{ authorId: 'other', author: 'Someone', body: 'ping', createdAt: '2026-07-09T00:00:00Z' }] })];
   const p = buildSnapshot({ cards, prs: [], state: emptyState(), config, errors: {} });
-  expect(p.todo.map(t => t.key)).toEqual(['PROJ-A']);
-  expect(p.buckets.needs_attention).toHaveLength(0);
+  expect(keysByStatus(p)).toEqual([['Assigned', ['PROJ-A']]]);
+  expect(all(p)[0]!.attention).toEqual([]);
+  expect(p.queue).toEqual([]);
 });
 
 test('a Jira-done card lands in doneCards with a matching doneTotal, celebrated once, and off the board', () => {
@@ -98,7 +119,7 @@ test('a Jira-done card lands in doneCards with a matching doneTotal, celebrated 
   expect(p1.doneCards[0]!.doneAt).toBe('2026-07-08T00:00:00Z');
   expect(p1.doneTotal).toBe(1);
   expect(p1.newlyDone).toEqual(['PROJ-D']);
-  expect(Object.values(p1.buckets).flat()).toHaveLength(0);
+  expect(all(p1)).toHaveLength(0);
   const p2 = buildSnapshot({ cards, prs: [], state, config, errors: {} });
   expect(p2.newlyDone).toEqual([]);     // celebrated already
   expect(p2.doneTotal).toBe(1);
@@ -201,7 +222,7 @@ test('a Done card assigned to someone else never enters the celebration ledger',
 test('board items carry the card fix versions', () => {
   const cards = [card({ key: 'PROJ-F', fixVersions: ['2026.9'] })];
   const p = buildSnapshot({ cards, prs: [], state: emptyState(), config, errors: {} });
-  expect(p.buckets.in_progress[0]!.fixVersions).toEqual(['2026.9']);
+  expect(all(p)[0]!.fixVersions).toEqual(['2026.9']);
 });
 
 test('a merged-but-not-Done card stays on the board with its PR shown as merged, and is not counted as done', () => {
@@ -214,7 +235,7 @@ test('a merged-but-not-Done card stays on the board with its PR shown as merged,
   expect(p.doneCards).toHaveLength(0);
   expect(p.doneTotal).toBe(0);
   // Stays on the board (QA can still reject it) with the merged PR as context.
-  const item = Object.values(p.buckets).flat().find(i => i.key === 'PROJ-5');
+  const item = all(p).find(i => i.key === 'PROJ-5');
   expect(item).toBeDefined();
   expect(item!.pr?.state).toBe('merged');
 });
@@ -277,8 +298,8 @@ test('refresh() success path: a resolved fetchJiraCards sets state.lastCards and
 
   expect(state.lastCards).toBe(freshCards);
   expect(payload.errors.jira).toBeNull();
-  expect(payload.buckets.in_progress.some(i => i.key === 'PROJ-9')).toBe(true);
-  expect(payload.buckets.in_progress.some(i => i.key === 'PROJ-OLD')).toBe(false);
+  expect(all(payload).some(i => i.key === 'PROJ-9')).toBe(true);
+  expect(all(payload).some(i => i.key === 'PROJ-OLD')).toBe(false);
 });
 
 test('refresh() carries the filed list through, and a filed fetch failure keeps the last list and names itself', async () => {
@@ -300,8 +321,8 @@ test('never blanks the board: jira error reuses lastCards, errors.jira is set', 
   state.lastCards = [card()];
   const payload = await refresh({ config, state });
   expect(payload.errors.jira).toBe('jira down');
-  expect(payload.buckets.in_progress).toHaveLength(1);
-  expect(payload.buckets.in_progress[0]!.key).toBe('PROJ-1');
+  expect(all(payload)).toHaveLength(1);
+  expect(all(payload)[0]!.key).toBe('PROJ-1');
 });
 
 test('recentActivity lists merges within 7 days of now', () => {
@@ -350,9 +371,7 @@ test('item comments merge both sources, newest first, capped at 10', () => {
     ],
   });
   const snap = buildSnapshot({ cards: [c], prs: [p1], state: emptyState(), config, errors: {} });
-  // Unread comments are a badge, not a route: the card sits in its status
-  // bucket (waiting_review here) and carries the comments.
-  const item = Object.values(snap.buckets).flat()[0]!;
+  const item = all(snap)[0]!;
   expect(item.comments.map(x => x.source)).toEqual(['jira', 'github', 'jira']);
   expect(item.comments[0]!.body).toBe('new jira');
   expect(item.comments).toHaveLength(3);
@@ -366,7 +385,7 @@ test('per-repo GitHub failure keeps that repo\'s PRs from state.lastPrs instead 
   state.lastPrs = [pr()];
   const payload = await refresh({ config, state });
   expect(payload.errors.github).toContain('o/r: 500 boom');
-  expect(payload.buckets.waiting_review[0]?.pr?.number).toBe(1);
+  expect(all(payload)[0]?.pr?.number).toBe(1);
 });
 
 test('a PR whose enrichment rejects keeps its fresh discovery fields and takes enrichment from state.lastPrs', async () => {
@@ -380,10 +399,10 @@ test('a PR whose enrichment rejects keeps its fresh discovery fields and takes e
   state.lastPrs = [staleGoodPr];
   const payload = await refresh({ config, state });
   expect(payload.errors.github).toContain('enrich failed');
-  // reviewState 'approved' comes from the fallback (enrichment-derived) and
-  // buckets it into mergeable; CI is discovery's and stays fresh.
-  expect(payload.buckets.mergeable[0]?.pr?.reviewState).toBe('approved');
-  expect(payload.buckets.mergeable[0]?.pr?.ciStatus).toBe('unknown');
+  // reviewState 'approved' comes from the fallback (enrichment-derived); CI
+  // is discovery's and stays fresh.
+  expect(all(payload)[0]?.pr?.reviewState).toBe('approved');
+  expect(all(payload)[0]?.pr?.ciStatus).toBe('unknown');
 });
 
 // M1 (audit 2026-10-04): a failed comments call used to swap the whole fresh
@@ -402,7 +421,7 @@ test('a PR merged since last refresh stays merged when its enrichment rejects', 
   state.lastCards = [card()];
   state.lastPrs = [stale];
   const payload = await refresh({ config, state });
-  const item = Object.values(payload.buckets).flat().find(i => i.key === 'PROJ-1');
+  const item = all(payload).find(i => i.key === 'PROJ-1');
   expect(item?.pr?.state).toBe('merged');
   expect(item?.attention).toContain('merged_not_in_test');
   expect(item?.attention).not.toContain('ci_failing');
@@ -420,30 +439,29 @@ test('a PR merged since last refresh stays merged when its enrichment rejects', 
 
 // H2 (audit 2026-10-04): while the base branch's CI runs, discovery cannot
 // compute ciNewFailures; refresh carries the previous verdict over.
-test('a pending base keeps the previous ciNewFailures verdict, so a pre-existing failure stays out of Needs Attention', async () => {
+test('a pending base keeps the previous ciNewFailures verdict, so a pre-existing failure does not flag', async () => {
   const { fetchPrs } = await import('./github.ts');
   const state = emptyState();
   state.lastCards = [card()];
   state.lastPrs = [pr({ ciStatus: 'failing', ciNewFailures: [] })];
   vi.mocked(fetchPrs).mockResolvedValueOnce({ prs: [pr({ ciStatus: 'failing', ciBasePending: true })], errors: [], failedRepos: [] });
   const payload = await refresh({ config, state });
-  const item = Object.values(payload.buckets).flat()[0];
+  const item = all(payload)[0];
   expect(item?.pr?.ciNewFailures).toEqual([]);
   expect(item?.attention).not.toContain('ci_failing');
-  expect(payload.buckets.needs_attention).toHaveLength(0);
 
   // A previous verdict of real new failures is carried just the same.
   state.lastPrs = [pr({ ciStatus: 'failing', ciNewFailures: ['lint'] })];
   vi.mocked(fetchPrs).mockResolvedValueOnce({ prs: [pr({ ciStatus: 'failing', ciBasePending: true })], errors: [], failedRepos: [] });
   const red = await refresh({ config, state });
-  expect(red.buckets.needs_attention[0]?.attention).toContain('ci_failing');
+  expect(all(red)[0]?.attention).toContain('ci_failing');
 
   // No previous verdict at all: base pending alone holds off the flag.
   state.lastPrs = [];
   vi.mocked(fetchPrs).mockResolvedValueOnce({ prs: [pr({ ciStatus: 'failing', ciBasePending: true })], errors: [], failedRepos: [] });
   const none = await refresh({ config, state });
-  expect(none.buckets.needs_attention).toHaveLength(0);
-  expect(Object.values(none.buckets).flat()[0]?.pr).toMatchObject({ ciBasePending: true });
+  expect(all(none)[0]?.attention).not.toContain('ci_failing');
+  expect(all(none)[0]?.pr).toMatchObject({ ciBasePending: true });
 });
 
 test('demo mode builds populated snapshot without network', async () => {
@@ -456,12 +474,10 @@ test('demo mode builds populated snapshot without network', async () => {
     port: 3010, writeEnabled: false,
   };
   const p = await realRefresh({ config: demoConfig, state });
-  const boardCount = Object.values(p.buckets).flat().length;
+  const boardCount = all(p).length;
   expect(boardCount).toBeGreaterThan(0);
-  expect(p.todo.length).toBeGreaterThan(0);
-  expect(p.blocked.length).toBeGreaterThan(0);
-  expect(p.buckets.needs_attention.length).toBeGreaterThan(0);
-  expect(p.buckets.qa_ready.length).toBeGreaterThan(0);
+  expect(p.groups.map(g => g.status)).toEqual(expect.arrayContaining(['To Do', 'Blocked', 'In Progress', 'In Test']));
+  expect(p.queue.length).toBeGreaterThan(0);
   expect(p.doneCards.length).toBeGreaterThan(0);   // Jira-done cards drive the Done page
   expect(p.newlyDone.length).toBeGreaterThan(0);
   expect(p.unlinkedPrs.length).toBeGreaterThan(0);
@@ -536,7 +552,7 @@ test('item comment history is capped per source so a chatty PR cannot evict Jira
     prs: [pr({ comments: prComments })],
     state: emptyState(), config, errors: {},
   });
-  const comments = Object.values(p.buckets).flat()[0]!.comments;
+  const comments = all(p)[0]!.comments;
   expect(comments.filter(c => c.source === 'jira')).toHaveLength(10);
   expect(comments.filter(c => c.source === 'github')).toHaveLength(10);
   // merged list is fully newest-first across sources
@@ -548,19 +564,19 @@ test('routing off-board (Done) forgets acked reasons so a reopened card re-trigg
   const state = emptyState();
   const prs = [pr({ branch: 'PROJ-1-x', state: 'merged', mergedAt: '2026-07-03T00:00:00Z' })];
   // ack while active
-  state.cards['PROJ-1'] = { lastSeenPr: null, lastSeenJira: null, override: null, overrideAt: null, ackedReasons: ['merged_not_in_test'] };
+  state.cards['PROJ-1'] = { lastSeenPr: null, lastSeenJira: null, ackedReasons: ['merged_not_in_test'] };
   buildSnapshot({ cards: [card({ status: 'Done' })], prs, state, config, errors: {} });
   expect(state.cards['PROJ-1']!.ackedReasons).toBeNull();
   // reopened on the SAME merge: the card already went through QA for it, so
   // this is a rejection, not a forgotten move — no re-flag (H1).
   const p = buildSnapshot({ cards: [card()], prs, state, config, errors: {} });
-  expect(Object.values(p.buckets).flat()[0]!.attention).not.toContain('merged_not_in_test');
+  expect(all(p)[0]!.attention).not.toContain('merged_not_in_test');
   // A NEW merge after the card was last seen Done is a fresh event again and,
   // with the ack forgotten, re-triggers. (Future date: reachedTestAt is the
   // wall clock of the Done refresh above.)
   const later = [pr({ branch: 'PROJ-1-y', number: 2, state: 'merged', mergedAt: '2999-01-01T00:00:00Z' })];
   const p2 = buildSnapshot({ cards: [card()], prs: later, state, config, errors: {} });
-  expect(p2.buckets.needs_attention[0]!.attention).toContain('merged_not_in_test');
+  expect(all(p2)[0]!.attention).toContain('merged_not_in_test');
 });
 
 test('buildSnapshot stamps reachedTestAt for a Done card (H1)', () => {
@@ -571,21 +587,21 @@ test('buildSnapshot stamps reachedTestAt for a Done card (H1)', () => {
 
 test('buildSnapshot excludes write-back comment ids from the own-reply watermark (L3)', () => {
   const state = emptyState();
-  state.cards['PROJ-1'] = { lastSeenPr: null, lastSeenJira: '2026-07-01T00:00:00Z', override: null, overrideAt: null };
+  state.cards['PROJ-1'] = { lastSeenPr: null, lastSeenJira: '2026-07-01T00:00:00Z' };
   const comments = [
     { id: '10', author: 'QA', authorId: 'qa', body: 'question?', createdAt: '2026-07-02T00:00:00Z' },
     { id: '11', author: 'Me', authorId: 'me', body: 'automated: PR updated', createdAt: '2026-07-03T00:00:00Z' },
   ];
   const before = buildSnapshot({ cards: [card({ comments })], prs: [], state, config, errors: {} });
-  expect(Object.values(before.buckets).flat()[0]!.attention).not.toContain('new_jira_comments');
+  expect(all(before)[0]!.attention).not.toContain('new_jira_comments');
   state.postedCommentIds = ['11'];
   const after = buildSnapshot({ cards: [card({ comments })], prs: [], state, config, errors: {} });
-  expect(Object.values(after.buckets).flat()[0]!.attention).toContain('new_jira_comments');
+  expect(all(after)[0]!.attention).toContain('new_jira_comments');
 });
 
 test('a GitHub error marks PR data degraded so acks are not pruned', () => {
   const state = emptyState();
-  state.cards['PROJ-1'] = { lastSeenPr: null, lastSeenJira: null, override: null, overrideAt: null, ackedReasons: ['ci_failing'] };
+  state.cards['PROJ-1'] = { lastSeenPr: null, lastSeenJira: null, ackedReasons: ['ci_failing'] };
   buildSnapshot({ cards: [card()], prs: [], state, config, errors: { github: 'boom' } });
   expect(state.cards['PROJ-1']!.ackedReasons).toEqual(['ci_failing']);
 });
@@ -594,7 +610,7 @@ test('an unrelated repo failure does not stop ack-pruning for cards whose PR dat
   const { fetchPrs } = await import('./github.ts');
   const state = emptyState();
   state.lastCards = [card()]; // fetchJiraCards is mocked to reject in this suite
-  state.cards['PROJ-1'] = { lastSeenPr: null, lastSeenJira: null, override: null, overrideAt: null, ackedReasons: ['ci_failing'] };
+  state.cards['PROJ-1'] = { lastSeenPr: null, lastSeenJira: null, ackedReasons: ['ci_failing'] };
   // o/r fetched fine (CI now green — the acked reason has cleared); o/dead is
   // permanently broken. The stale-repo failure must degrade only o/dead.
   vi.mocked(fetchPrs).mockResolvedValueOnce({ prs: [pr({ ciStatus: 'passing' })], errors: ['o/dead: Not Found'], failedRepos: ['o/dead'] });
@@ -610,7 +626,7 @@ test('a whole-fetch GitHub failure degrades everything and preserves acks', asyn
   // can keep the ack. With failing CI here the reason was still present and
   // the ack survived with or without degradation, so this tested nothing.
   state.lastPrs = [pr({ ciStatus: 'passing' })];
-  state.cards['PROJ-1'] = { lastSeenPr: null, lastSeenJira: null, override: null, overrideAt: null, ackedReasons: ['ci_failing'] };
+  state.cards['PROJ-1'] = { lastSeenPr: null, lastSeenJira: null, ackedReasons: ['ci_failing'] };
   vi.mocked(fetchPrs).mockRejectedValueOnce(new Error('github down'));
   await refresh({ config, state });
   expect(state.cards['PROJ-1']!.ackedReasons).toEqual(['ci_failing']);
@@ -690,7 +706,7 @@ test('an enrichment recorded in the same second as the PR\'s updatedAt is re-enr
   });
   const first = await refresh({ config, state });
   expect(enrichPr).toHaveBeenCalledTimes(1);
-  expect(first.buckets.waiting_review[0]?.comments.map(c => c.body)).toEqual(['stale', 'same-second']);
+  expect(all(first)[0]?.comments.map(c => c.body)).toEqual(['stale', 'same-second']);
   expect(state.lastPrs?.[0]?.enrichConfirmed).toBe(true);
 
   // Confirmed for this updatedAt: the next refresh reuses it and carries the
@@ -698,7 +714,7 @@ test('an enrichment recorded in the same second as the PR\'s updatedAt is re-enr
   vi.mocked(fetchPrs).mockResolvedValueOnce({ prs: [pr({ updatedAt: at })], errors: [], failedRepos: [] });
   const second = await refresh({ config, state });
   expect(enrichPr).toHaveBeenCalledTimes(1);
-  expect(second.buckets.waiting_review[0]?.comments).toHaveLength(2);
+  expect(all(second)[0]?.comments).toHaveLength(2);
   expect(state.lastPrs?.[0]?.enrichedAt).toBe('2026-07-02T00:00:30Z');
   expect(state.lastPrs?.[0]?.enrichConfirmed).toBe(true);
 
@@ -757,7 +773,7 @@ test('a GitHub throttle collapses into one calm banner, keeping any real failure
   const payload = await refresh({ config, state });
   expect(payload.errors.github).toBe('GitHub throttled this refresh (rate limit) — showing last known data.');
   // The fallback still runs: the throttled repo's PRs stay on the board.
-  expect(payload.buckets.waiting_review[0]?.pr?.number).toBe(1);
+  expect(all(payload)[0]?.pr?.number).toBe(1);
 
   vi.mocked(fetchPrs).mockResolvedValueOnce({ prs: [], errors: [
     'o/r: GitHub 403 /repos/o/r: { "message": "You have exceeded a secondary rate limit." }',

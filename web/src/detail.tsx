@@ -1,9 +1,6 @@
 import { useEffect, useRef } from 'preact/hooks';
-import type { Item, Bucket } from './types.js';
-import { BUCKET_LABEL } from './types.js';
+import type { Item } from './types.js';
 import { ago } from './board.js';
-
-const MOVABLE: Bucket[] = ['in_progress', 'self_review', 'waiting_review', 'mergeable', 'qa_ready', 'in_qa'];
 
 // Jira can omit created/updated (server sends null); an unguarded
 // `new Date(null)` rendered a literal "Invalid Date" here.
@@ -31,14 +28,14 @@ function reviewDotClass(state: string): string {
   }
 }
 
-// The single most useful "what do I do next" line, derived from the same
-// attention signals that put the card where it is. Shown prominently so the
-// current state reads before any activity history.
+// The single most useful "what do I do next" line, derived from the card's
+// attention signals and PR state. Shown prominently so the current state
+// reads before any activity history.
 function nextAction(item: Item): string {
   const a = item.attention;
   const n = item.newComments.length;
   // PR fact, not attention flag — an acked card with red CI still needs the
-  // build fixed, even though it no longer sits in Needs Attention.
+  // build fixed, even though its queue entry is gone.
   if (item.pr?.state === 'open' && item.pr.ciStatus === 'failing') {
     const fresh = item.pr.ciNewFailures;
     if (fresh?.length === 0) return 'CI is failing, but only on checks already red on the base branch';
@@ -52,15 +49,13 @@ function nextAction(item: Item): string {
   }
   if (a.includes('missing_qa_instructions')) return 'In Test without QA instructions — add them to the Jira description';
   if (a.includes('missing_fix_version')) return 'In Test without a fix version — set it from the PR base branch';
-  switch (item.bucket) {
-    case 'self_review': return 'Self review needed — inspect PR before requesting peer review';
-    case 'waiting_review': return 'Waiting on reviewers';
-    case 'mergeable': return 'Approved — merge the PR and move the card to In Test';
-    case 'qa_ready': return 'QA Ready — awaiting a tester to pick it up';
-    case 'in_qa': return 'In QA — awaiting test sign-off';
-    case 'needs_attention': return 'Needs triage';
-    default: return 'In progress — keep it moving';
+  if (item.pr?.state === 'open') {
+    if (item.pr.isDraft) return 'Draft PR — self review before requesting peer review';
+    if (item.pr.reviewState === 'changes_requested') return 'Changes requested — address the review';
+    if (item.pr.reviewState === 'approved') return 'Approved — merge the PR and move the card to In Test';
+    return 'Waiting on reviewers';
   }
+  return `${item.jiraStatus} — keep it moving`;
 }
 
 function CommentRow({ c, reason }: { c: Item['comments'][number]; reason?: string }) {
@@ -116,8 +111,8 @@ function HistorySection({ label, comments }: { label: string; comments: Item['co
 export function Detail({ item, onClose, act, actionInFlight }:
   { item: Item; onClose: () => void; act: (b: object) => Promise<unknown>; actionInFlight: boolean }) {
   const fixVersions = item.fixVersions ?? [];
-  // newComments is the attention window: the comments that put (or would put)
-  // the card in Needs Attention plus anything newer, already filtered by the
+  // newComments is the attention window: the comments that raised (or would raise)
+  // the card's comment reason plus anything newer, already filtered by the
   // seen watermarks and the ignore-author policy server-side. Acknowledge
   // bumps the watermarks, so acked activity drops out of these on the next
   // fetch and a fresh actionable comment starts a new window.
@@ -225,15 +220,6 @@ export function Detail({ item, onClose, act, actionInFlight }:
         <HistorySection label="All Jira activity" comments={history.filter(c => c.source === 'jira')} />
         <HistorySection label="All GitHub activity" comments={history.filter(c => c.source === 'github')} />
 
-        {item.pinned && (
-          <div class="pr-detail-field">
-            <span class="pr-detail-field-label">Pinned</span>
-            <span class="pr-detail-field-value">
-              {item.pinnedAt ? `${BUCKET_LABEL[item.bucket]} · ${ago(item.pinnedAt)}` : BUCKET_LABEL[item.bucket]}
-            </span>
-          </div>
-        )}
-
         <div class="pr-detail-field">
           <span class="pr-detail-field-label">Days Since Activity</span>
           <span class="pr-detail-field-value">{item.daysSinceActivity ?? '—'}</span>
@@ -259,39 +245,6 @@ export function Detail({ item, onClose, act, actionInFlight }:
         >
           Acknowledge
         </button>
-        {/* Only offered when there's a pin to release. `pinned` comes from the
-            snapshot rather than local state so it stays right across tabs —
-            another tab's unpin arrives over SSE and this button disappears. */}
-        {item.pinned && (
-          <button
-            type="button"
-            class="action-btn action-btn--override"
-            disabled={actionInFlight}
-            title="Return this card to classifier control"
-            onClick={() => act({ type: 'unpin', key: item.key })}
-          >
-            Unpin
-          </button>
-        )}
-        <select
-          class="filter-select"
-          aria-label="Move card to bucket"
-          value=""
-          disabled={actionInFlight}
-          onChange={e => {
-            const b = (e.target as HTMLSelectElement).value as Bucket;
-            if (b) act({ type: 'move', key: item.key, bucket: b });
-          }}
-        >
-          <option value="" disabled>
-            Move to…
-          </option>
-          {MOVABLE.filter(b => b !== item.bucket).map(b => (
-            <option key={b} value={b}>
-              {BUCKET_LABEL[b]}
-            </option>
-          ))}
-        </select>
       </div>
     </div>
   );

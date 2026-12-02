@@ -10,7 +10,7 @@ See [docs/API.md](docs/API.md) for the full HTTP API reference and [docs/ARCHITE
 
 ![Board view: cards grouped into buckets from Needs Attention through In QA, with stat cards for each bucket plus Backlog and Done totals.](docs/images/board.jpg)
 
-The board groups cards into buckets, with filters for status and repo and a search box above the list.
+The board groups cards by their Jira status, in workflow order, with filters for status and repo and a search box above the list. Done cards sit in a collapsed section at the bottom.
 
 ![Detail panel: a selected card showing its Jira status, CI status, review state, days since activity, and creation date.](docs/images/detail.jpg)
 
@@ -30,15 +30,14 @@ Charts and the Recent Activity feed round out the board with PR lifecycle trends
   Your own open PRs with no Jira card get the same PR entries (CI, requested changes, comments, ready to merge), keyed by `owner/repo#n`.
 
   Within a priority, whatever has waited longest is first. **Open** takes you to the PR or card; **Done** dismisses that one entry and leaves the card's others. Entries also clear on their own when the underlying thing does (CI goes green, you reply on the Jira card, the PR merges, you submit the review). A dismissed review request comes back if the PR changes again. The tab title shows the count, and the 🔕 bell turns on a desktop notification for each new entry. `devhud todo` and the `todo_list` MCP tool read the same queue.
-- **Live updates**: the server refreshes Jira/GitHub on its own schedule (`refreshIntervalSeconds` in `config.json`, default 120) and pushes every new snapshot to open tabs over Server-Sent Events (`GET /api/events`) — leave it on a screen and it stays current, no clicking refresh, and N open tabs still cost one API sweep. Moves and acks in one tab appear in every other tab immediately.
-- **Buckets**: cards land in Needs Attention, In Progress, Self Review Needed, Waiting in Review, Mergeable, QA Ready, or In QA based on Jira status and linked PR state. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#classification-rules) for the exact rules.
-- **Attention triggers**: a card surfaces in Needs Attention on CI failing, a merged PR whose card isn't yet In Test/Done, or a new Jira comment while the card is In Test — except while its PR is a draft, which routes to Self Review Needed instead until the card reaches a review status. Other triggers (new comments on cards elsewhere, missing QA instructions or fix version) show as pills on the row without moving the card.
-- **Drag-and-drop**: drag a card between any bucket except Needs Attention (In Progress, Self Review Needed, Waiting in Review, Mergeable, QA Ready, In QA) to pin it there (an override), independent of what the classifier would otherwise pick. Pinned cards show a **Pinned** line in the detail panel and an **Unpin** button that hands them back to the classifier.
+- **Live updates**: the server refreshes Jira/GitHub on its own schedule (`refreshIntervalSeconds` in `config.json`, default 120) and pushes every new snapshot to open tabs over Server-Sent Events (`GET /api/events`) — leave it on a screen and it stays current, no clicking refresh, and N open tabs still cost one API sweep. Acks in one tab appear in every other tab immediately.
+- **Status groups**: one group per Jira status, ordered by `jira.statusOrder` (default New, Assigned, In Progress, Code Review, In Test, Blocked, Need Info). Statuses not in the list follow it alphabetically. Each card shows its key, title, fix version and a compact PR badge (draft/open/merged, CI, review). Grouping is the card's Jira status and nothing else; the TODO queue is where the attention signals live.
+- **Attention pills**: a card with a queue reason (CI failing, a merged PR whose card isn't yet In Test/Done, new comments, missing QA instructions or fix version) wears a pill on its row. Pills never move a card.
 - **Charts**: a Monthly Activity line chart (Opened/Merged/Closed) and a Top Repos stacked bar chart (Active/Merged/Closed), built from the full PR lifecycle log.
 - **Activity groups**: a Recent Activity feed grouped by Merged, Closed, and Comments over the last 7 days.
 - **Demo mode**: canned data through the real pipeline, no credentials or network calls required.
 - **Celebration**: confetti and a toast the first time one of your cards is observed reaching Done in Jira (a merged PR only means the code is ready for QA, so it is not celebrated).
-- **Attention notifications** (opt-in): toggle the 🔕 bell in the header to get a desktop notification when a card newly enters Needs Attention. Only fires while the tab is hidden — a board you're looking at already shows the card — and never replays what was already there when the page loaded. Off until you turn it on, and the browser's permission prompt appears on that click rather than at page load.
+- **Attention notifications** (opt-in): toggle the 🔕 bell in the header to get a desktop notification for each new TODO entry. Only fires while the tab is hidden — a board you're looking at already shows the card — and never replays what was already there when the page loaded. Off until you turn it on, and the browser's permission prompt appears on that click rather than at page load.
 - **Write-back** (opt-in, off by default): transition a Jira card, comment on a card, or comment on a PR via the CLI or MCP tools, and optionally move cards whose PR merged to In Test automatically (`autoTransitionMerged`). See the Write-back section below.
 
 ## Demo mode
@@ -100,6 +99,7 @@ Or by hand: copy `config.example.json` to `config.json` and fill in, then `chmod
 
 - **Jira**: `baseUrl` must be an `https://` URL (every request carries your API token as Basic auth); `http://` is accepted only for `localhost`/`127.0.0.1`/`[::1]`, e.g. a Data Center instance over an SSH tunnel. Get your API token at https://id.atlassian.com/manage-profile/security/api-tokens. Get your accountId by visiting `https://<baseUrl>/rest/api/3/myself` (e.g., `https://mysite.atlassian.net/rest/api/3/myself`) while logged in, then copy the `accountId` field, or ask a Claude session with the Atlassian MCP to look it up.
 - **GitHub**: Create a token with `repo` read scope. Falls back to `GITHUB_TOKEN` env var if not provided in config. An empty token is not checked at load: every GitHub call then fails with a 401 banner, so when you leave `github.token` blank make sure `GITHUB_TOKEN` reaches the server (under launchd it only does through `EnvironmentVariables`, see below).
+- **Group order**: `jira.statusOrder` lists status names in the order the board shows their groups, matched ignoring case and surrounding whitespace. Statuses you leave out come after the listed ones, alphabetically. Omit it for the default shown in `config.example.json`.
 - **Jira statuses**: `jira.statuses` maps your workflow's status names onto the board's stages (`todo`, `inProgress`, `review`, `inTest`, `done`, `blocked`, `canceled`). Each takes one name or a list, e.g. `"review": ["Code Review", "PR Review"]`; matching ignores case. For `inTest`, the first name in a list is what `autoTransitionMerged` moves cards to. Anything you leave out keeps the defaults shown in `config.example.json`.
 - **ignoreAuthors** (optional): comment authors to never flag, case-insensitive substring match. Default `["Rovo"]`. Your own comments are already excluded.
 - **Multiple GitHub accounts**: replace `token`/`username` with an `identities` array; each entry has `username`, `tokenEnv` (the env var holding its token) and optional `repos`. A repo belongs to the identity whose `repos` lists it (names are case-insensitive; a repo may be listed under only one identity, and spellings that differ only in case are rejected). The one identity without `repos` is the catch-all: it owns every entry in the top-level `github.repos` that no identity lists (at most one catch-all is allowed). With no catch-all, every top-level repo must be listed under an identity, or the config fails to load; nothing silently falls back to another account. PR fetches, enrichment and PR comments all use the owning identity's token, and comments from any listed username count as your own.
@@ -177,15 +177,13 @@ was used is printed to stderr.
 
 ```bash
 node server/cli.ts todo                  # the prioritized TODO queue
-node server/cli.ts status                # counts + needs-attention rows
+node server/cli.ts status                # cards grouped by Jira status
 node server/cli.ts status --json         # full snapshot
 node server/cli.ts refresh               # fetch fresh data, then show status
 node server/cli.ts ack PROJ-123          # clear attention flags on a card
 node server/cli.ts ack PROJ-123 new_pr_comments  # dismiss one TODO entry
 node server/cli.ts ack acme/api#12 review_requested  # dismiss a review request
 node server/cli.ts ack acme/api#7 new_pr_comments    # same for a PR with no card
-node server/cli.ts move PROJ-123 in_qa   # pin a card to a bucket
-node server/cli.ts unpin PROJ-123        # release the pin, back to classifier control
 node server/cli.ts serve                 # run the server in the foreground
 node server/cli.ts open                  # open the dashboard in your browser
 
@@ -234,10 +232,8 @@ Tools exposed:
 
 - `todo_list`: the ranked TODO queue, the main tool. Each entry has a url to act on and a `reason`; dismiss one with `ack_card` and that reason.
 - `board_status`: the full current board snapshot (same payload as `GET /api/data`).
-- `refresh`: fetch fresh Jira/GitHub data and return a summary (bucket counts, errors, newly Done cards).
+- `refresh`: fetch fresh Jira/GitHub data and return a summary (per-status card counts, errors, newly Done cards).
 - `ack_card`: acknowledge a card's attention flags, or with `reason` dismiss one TODO entry (PR-only entries take the PR ref, `owner/repo#n`).
-- `move_card`: pin a card to a bucket.
-- `unpin_card`: release a pin and return the card to classifier control.
 - `card_comments`: one card's comment history and unseen comments.
 - `transition_card`, `comment_card`, `comment_pr`: write-back tools — see the Write-back section below. Their descriptions instruct Claude to draft the content, show it to you, and only call the tool after you approve it in conversation.
 
@@ -272,23 +268,17 @@ What this protects against: other OS users on the machine, and processes or cont
 - `GET /api/data` returns the last snapshot from memory.
 - `GET /api/events` is a Server-Sent Events stream: the current snapshot on connect, then a new one after every refresh, action and successful write.
 - `POST /api/refresh` fetches fresh Jira/GitHub data (or demo data) and rebuilds the snapshot.
-- `POST /api/action` applies an `ack`, `move` or `unpin` to one card.
+- `POST /api/action` acknowledges a card, or one TODO entry on it.
 - `POST /api/write` (gated, off by default) transitions a card, comments on a card, or comments on a PR.
 
-Manual moves, pins and acknowledgements are stored locally in `data/state.json`. Jira and GitHub are read-only unless you've explicitly enabled write-back.
+Acknowledgements are stored locally in `data/state.json`. Jira and GitHub are read-only unless you've explicitly enabled write-back.
 
-## Buckets
+## Status groups
 
-- **needs_attention**: Blocked-or-broken only — CI failing on an open PR, or a PR merged while the card is not in "In Test" or "Done". An open **draft** PR outranks both and routes to self_review regardless, unless the card is in a review status (see below). These stay muted after an ack only while they remain continuously true, and re-fire as new events once they clear and recur. One more case routes here: a new Jira comment on an "In Test" card (QA is waiting on the developer; reading the comment clears it and the card returns to qa_ready). Other signals (new comments elsewhere, missing QA instructions) do **not** move a card: they stay in the column their status earns and show a pill instead, because a pending event shouldn't evict a card from its lifecycle state. Comment signals are cleared by acking/moving, which reset the seen horizon.
-- **self_review**: Open **draft** PR whose card is not yet in a review status. The draft flag is the only thing that routes a card here (#91): clearing it moves the card on even before any reviewer has posted.
-- **waiting_review**: Any open non-draft PR that isn't approved, whatever its review activity; or the card is in a review status (with or without a PR). The review status is "Code Review" or "In Review" by default, matched case-insensitively; set `jira.statuses.review` if your project renamed it. A card in a review status lands here even before its PR exists, and also when its PR is still a draft — moving the card is the explicit "I have self-reviewed it, it is out for peer review" signal (#53).
-- **mergeable**: Open non-draft PR approved. A draft PR never reads as mergeable, however its reviews landed.
-- **qa_ready**: Jira card status is "In Test" and no unread Jira comment is pending (an unread one routes to needs_attention until read).
-- **in_qa**: Manual-move destination for cards actively being tested (a pinned override; the classifier itself routes In Test cards to QA Ready).
-- **in_progress**: Everything else (default).
-- **blocked** (off-board, like Todo): Jira status is "Blocked" (or `jira.statuses.blocked` if the project renamed it). Not a drag-and-drop bucket; the classifier never sees these cards.
-- Every configured status name — review, In Test, Done, To Do, Canceled, Blocked — is compared case-insensitively and ignoring surrounding whitespace, since a Jira status name is free text an admin can re-case.
-- A manual move pins the card to its bucket and holds it there over everything except a routing attention trigger (`ci_failing`, `merged_not_in_test`) and an open draft PR on a card not yet in a review status, both of which outrank a pin. New comments do not override a pin, they show as a pill on the pinned card. Overrides auto-clear when the card's Jira status changes (a transition supersedes the pin, including into In Test or Done); a card you drag to In QA while it is In Test stays there until its status changes. You can release one yourself with the detail panel's **Unpin** button, `devhud unpin <KEY>`, or the `unpin_card` MCP tool.
+- The board has one group per distinct Jira status among your in-flight cards, including To Do and Blocked. Canceled cards are left off; Done cards go to the collapsed Done section and the `/done` page.
+- Group order comes from `jira.statusOrder`, default New, Assigned, In Progress, Code Review, In Test, Blocked, Need Info. Unlisted statuses go after the listed ones, alphabetically.
+- Status names are compared case-insensitively and ignoring surrounding whitespace, since a Jira status name is free text an admin can re-case. Two cards whose statuses differ only in case share a group.
+- To Do cards with no PR and Blocked cards are grouped but never raise TODO entries, as before.
 
 ## Upgrading an existing checkout
 
@@ -314,4 +304,4 @@ harmless.
 
 ## Local State
 
-Manual moves and acknowledgements are stored in `data/state.json`. Server reads live Jira/GitHub state on each `/api/refresh` and merges with your local overrides. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#statejson-anatomy) for the full shape.
+Acknowledgements and seen horizons are stored in `data/state.json`. Server reads live Jira/GitHub state on each `/api/refresh` and merges it with that local state. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#statejson-anatomy) for the full shape.

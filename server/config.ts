@@ -21,6 +21,7 @@ interface RawConfig {
   jira?: {
     baseUrl?: string; email?: string; apiToken?: string;
     projectKey?: string; accountId?: string; statuses?: Partial<JiraStatuses>;
+    statusOrder?: unknown;
   };
   github?: {
     // Single-identity shape (backward compat): token/username/repos at the top level.
@@ -229,6 +230,13 @@ export function loadConfig(path: string = CONFIG_PATH): Config {
     }
   }
 
+  // Optional board group order (#171); a wrong shape would silently fall
+  // back to alphabetical, so it is rejected like a bad status name.
+  const statusOrder = jira.statusOrder;
+  if (statusOrder !== undefined && (!Array.isArray(statusOrder) || statusOrder.some(n => typeof n !== 'string' || !n.trim()))) {
+    throw new Error(`config at ${path} has an invalid "jira.statusOrder" (${JSON.stringify(statusOrder)}); must be a list of status names`);
+  }
+
   // Off by default: write-back (Jira transitions/comments, PR comments) must
   // be explicitly opted into. See server/writeback.ts's checkWriteGate.
   return {
@@ -236,6 +244,7 @@ export function loadConfig(path: string = CONFIG_PATH): Config {
       baseUrl: jira.baseUrl, email: jira.email, apiToken: jira.apiToken,
       projectKey: jira.projectKey!, accountId: jira.accountId!,
       statuses: { ...DEFAULT_STATUSES, ...(jira.statuses ?? {}) },
+      ...(statusOrder ? { statusOrder: statusOrder as string[] } : {}),
     },
     github: {
       token: firstIdentity.token,

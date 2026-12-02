@@ -1,14 +1,13 @@
 // @vitest-environment happy-dom
 //
-// Component tests for the board: the drag-and-drop drop handler (which
-// constructs the /api/action payload), the filter/search derivations, and the
-// rendered row/stat markup. All of this rode on manual testing until the SSE
-// work brought a DOM environment into the repo.
+// Component tests for the board: the filter/search derivations and the
+// rendered group/row/stat markup. All of this rode on manual testing until
+// the SSE work brought a DOM environment into the repo.
 import { test, expect, vi, beforeEach } from 'vitest';
 import { h, render } from 'preact';
 import { act } from 'preact/test-utils';
-import { useBoardFilter, BoardList, BoardStats, BoardFilterBar, ago } from './board.js';
-import type { DashboardData, Item, Bucket, PrRef } from './types.js';
+import { useBoardFilter, BoardList, BoardStats, BoardFilterBar, ago, prBadge } from './board.js';
+import type { DashboardData, Item, PrRef } from './types.js';
 
 const pr = (overrides: Partial<PrRef> = {}): PrRef => ({
   repo: 'acme/webapp', number: 12, url: 'https://github.com/acme/webapp/pull/12', branch: 'b',
@@ -17,42 +16,24 @@ const pr = (overrides: Partial<PrRef> = {}): PrRef => ({
 
 const item = (overrides: Partial<Item> = {}): Item => ({
   key: 'P-1', summary: 'Fix the thing', jiraStatus: 'In Progress', jiraUrl: 'https://j/browse/P-1',
-  bucket: 'in_progress', attention: [], newComments: [], comments: [], pr: null,
-  createdAt: null, updatedAt: null, daysSinceActivity: null, pinned: false, pinnedAt: null,
+  attention: [], newComments: [], comments: [], pr: null,
+  createdAt: null, updatedAt: null, daysSinceActivity: null,
   ...overrides,
 });
 
-const emptyBuckets = (): Record<Bucket, Item[]> => ({
-  needs_attention: [], in_progress: [], self_review: [], waiting_review: [], mergeable: [], qa_ready: [], in_qa: [],
-});
-
-const data = (buckets: Partial<Record<Bucket, Item[]>> = {}): DashboardData => ({
+// Groups in the order given, as the server sends them.
+const data = (groups: Record<string, Item[]> = {}): DashboardData => ({
   updatedAt: '2026-08-01T00:00:00Z', errors: { jira: null, github: null }, queue: [], reviewRequests: [],
-  buckets: { ...emptyBuckets(), ...buckets },
-  todo: [], blocked: [], filed: [], unlinkedPrs: [], doneCards: [], doneTotal: 3, newlyDone: [], recentActivity: [], prLog: [],
+  groups: Object.entries(groups).map(([status, items]) => ({ status, items })),
+  filed: [], unlinkedPrs: [], doneCards: [], doneTotal: 3, newlyDone: [], recentActivity: [], prLog: [],
 });
-
-// A DragEvent stand-in: happy-dom has no DataTransfer, and the handlers only
-// ever touch getData/setData/effectAllowed/dropEffect/preventDefault.
-const dragEvent = (key?: string) => {
-  const store = new Map<string, string>();
-  if (key !== undefined) store.set('text/plain', key);
-  return {
-    preventDefault: vi.fn(),
-    dataTransfer: {
-      setData: (k: string, v: string) => store.set(k, v),
-      getData: (k: string) => store.get(k) ?? '',
-      effectAllowed: '', dropEffect: '',
-    },
-  } as unknown as DragEvent;
-};
 
 let board: ReturnType<typeof useBoardFilter>;
 let host: HTMLElement;
 
-function mountFilter(d: DashboardData | null, actFn: (b: object) => Promise<void>, inFlight = false) {
+function mountFilter(d: DashboardData | null) {
   function Probe() {
-    board = useBoardFilter(d, actFn, inFlight);
+    board = useBoardFilter(d);
     return null;
   }
   host = document.createElement('div');
@@ -65,115 +46,53 @@ beforeEach(() => {
   vi.stubGlobal('matchMedia', (q: string) => ({ matches: q.includes('reduce'), addEventListener() {}, removeEventListener() {} }));
 });
 
-// --- drop handler: the payload that reaches /api/action ---
-
-test('dropping a card on another bucket issues a move with that bucket', () => {
-  const actFn = vi.fn(async () => {});
-  mountFilter(data({ in_progress: [item()] }), actFn);
-
-  act(() => { board.onSectionDrop(dragEvent('P-1'), 'in_qa'); });
-
-  expect(actFn).toHaveBeenCalledTimes(1);
-  expect(actFn).toHaveBeenCalledWith({ type: 'move', key: 'P-1', bucket: 'in_qa' });
-});
-
-test('dropping a card back on the bucket it already occupies is a no-op', () => {
-  const actFn = vi.fn(async () => {});
-  mountFilter(data({ in_progress: [item()] }), actFn);
-
-  act(() => { board.onSectionDrop(dragEvent('P-1'), 'in_progress'); });
-
-  expect(actFn).not.toHaveBeenCalled();
-});
-
-test('a drop while another action is in flight is ignored rather than queued', () => {
-  const actFn = vi.fn(async () => {});
-  mountFilter(data({ in_progress: [item()] }), actFn, true);
-
-  act(() => { board.onSectionDrop(dragEvent('P-1'), 'in_qa'); });
-
-  expect(actFn).not.toHaveBeenCalled();
-});
-
-test('a drop carrying no card key does nothing', () => {
-  const actFn = vi.fn(async () => {});
-  mountFilter(data({ in_progress: [item()] }), actFn);
-
-  act(() => { board.onSectionDrop(dragEvent(), 'in_qa'); });
-
-  expect(actFn).not.toHaveBeenCalled();
-});
-
-test('onRowDragStart puts the card key on the drag payload', () => {
-  mountFilter(data({ in_progress: [item()] }), vi.fn(async () => {}));
-  const e = dragEvent();
-  act(() => { board.onRowDragStart(e, 'P-1'); });
-  expect(e.dataTransfer!.getData('text/plain')).toBe('P-1');
-  expect(e.dataTransfer!.effectAllowed).toBe('move');
-});
-
-// --- drag highlight counter ---
-
-test('the drop highlight survives dragenter/dragleave churn over child elements', () => {
-  mountFilter(data({ in_progress: [item()] }), vi.fn(async () => {}));
-
-  // Pointer crosses the section, then a child inside it: two enters, one leave.
-  act(() => { board.onSectionDragEnter('in_qa'); });
-  expect(board.dragOverBucket).toBe('in_qa');
-  act(() => { board.onSectionDragEnter('in_qa'); });
-  act(() => { board.onSectionDragLeave('in_qa'); });
-  expect(board.dragOverBucket).toBe('in_qa'); // still inside: counter is 1
-
-  act(() => { board.onSectionDragLeave('in_qa'); });
-  expect(board.dragOverBucket).toBeNull(); // truly left: counter back to 0
-});
-
 // --- filtering ---
 
 test('search matches key and summary case-insensitively, and counts reflect it', () => {
-  const d = data({ in_progress: [item({ key: 'P-1', summary: 'Fix login' }), item({ key: 'P-2', summary: 'Charts' })] });
-  mountFilter(d, vi.fn(async () => {}));
+  const d = data({ 'In Progress': [item({ key: 'P-1', summary: 'Fix login' }), item({ key: 'P-2', summary: 'Charts' })] });
+  mountFilter(d);
 
   expect(board.total).toBe(2);
   act(() => { board.setQ('LOGIN'); });
   expect(board.shown).toBe(1);
-  expect(d.buckets.in_progress.filter(board.match).map(i => i.key)).toEqual(['P-1']);
+  expect(d.groups[0]!.items.filter(board.match).map(i => i.key)).toEqual(['P-1']);
 
   act(() => { board.setQ('p-2'); });
-  expect(d.buckets.in_progress.filter(board.match).map(i => i.key)).toEqual(['P-2']);
+  expect(d.groups[0]!.items.filter(board.match).map(i => i.key)).toEqual(['P-2']);
 });
 
 test('the repo filter hides cards with no linked PR, and repos are distinct and sorted', () => {
   const d = data({
-    in_progress: [
+    'In Progress': [
       item({ key: 'P-1', pr: pr({ repo: 'acme/webapp' }) }),
       item({ key: 'P-2', pr: pr({ repo: 'acme/api' }) }),
       item({ key: 'P-3', pr: null }),
       item({ key: 'P-4', pr: pr({ repo: 'acme/webapp' }) }),
     ],
   });
-  mountFilter(d, vi.fn(async () => {}));
+  mountFilter(d);
 
   expect(board.repos).toEqual(['acme/api', 'acme/webapp']);
 
   act(() => { board.setRepoFilter('acme/webapp'); });
-  expect(d.buckets.in_progress.filter(board.match).map(i => i.key)).toEqual(['P-1', 'P-4']);
+  expect(d.groups[0]!.items.filter(board.match).map(i => i.key)).toEqual(['P-1', 'P-4']);
 });
 
-test('the status filter narrows to one bucket', () => {
-  const d = data({ in_progress: [item({ key: 'P-1' })], mergeable: [item({ key: 'P-2', bucket: 'mergeable' })] });
-  mountFilter(d, vi.fn(async () => {}));
+test('the status filter narrows to one group', () => {
+  const d = data({ 'In Progress': [item({ key: 'P-1' })], 'Code Review': [item({ key: 'P-2', jiraStatus: 'Code Review' })] });
+  mountFilter(d);
 
-  act(() => { board.setStatusFilter('mergeable'); });
+  expect(board.statuses).toEqual(['In Progress', 'Code Review']);
+  act(() => { board.setStatusFilter('Code Review'); });
   expect(board.shown).toBe(1);
-  expect(d.buckets.mergeable.filter(board.match).map(i => i.key)).toEqual(['P-2']);
+  expect(board.visibleGroups.map(g => g.status)).toEqual(['Code Review']);
 });
 
 // --- rendered markup ---
 
 function mountList(d: DashboardData, onSelect = vi.fn()) {
   function Harness() {
-    const b = useBoardFilter(d, vi.fn(async () => {}), false);
+    const b = useBoardFilter(d);
     return h(BoardList, { data: d, selectedKey: null, onSelect, board: b });
   }
   host = document.createElement('div');
@@ -183,20 +102,22 @@ function mountList(d: DashboardData, onSelect = vi.fn()) {
 }
 
 test('every external PR link carries rel="noopener noreferrer"', () => {
-  mountList(data({
-    in_progress: [item({ key: 'P-1', pr: pr() })],
-    mergeable: [item({ key: 'P-2', bucket: 'mergeable', pr: pr({ number: 34, reviewState: 'approved' }) })],
-  }));
+  const d = data({
+    'In Progress': [item({ key: 'P-1', pr: pr() })],
+    'Code Review': [item({ key: 'P-2', jiraStatus: 'Code Review', pr: pr({ number: 34, reviewState: 'approved' }) })],
+  });
+  d.doneCards = [{ key: 'P-0', summary: 'Shipped', jiraStatus: 'Done', jiraUrl: 'https://j/browse/P-0', pr: null, doneAt: null }];
+  mountList(d);
 
   const links = [...host.querySelectorAll('a[target="_blank"]')];
-  expect(links.length).toBe(2);
+  expect(links.length).toBe(3);
   // The audit found this drifted on exactly one anchor; assert on all of them
   // rather than a representative sample.
   for (const a of links) expect(a.getAttribute('rel')).toBe('noopener noreferrer');
 });
 
 test('clicking a row selects it; clicking its PR link does not', () => {
-  const onSelect = mountList(data({ in_progress: [item({ key: 'P-1', pr: pr() })] }));
+  const onSelect = mountList(data({ 'In Progress': [item({ key: 'P-1', pr: pr() })] }));
 
   const row = host.querySelector('.pr-row')!;
   act(() => { row.dispatchEvent(new Event('click', { bubbles: true })); });
@@ -209,7 +130,7 @@ test('clicking a row selects it; clicking its PR link does not', () => {
 });
 
 test('rows are keyboard-operable with Enter and Space on the row button', () => {
-  const onSelect = mountList(data({ in_progress: [item({ key: 'P-1' })] }));
+  const onSelect = mountList(data({ 'In Progress': [item({ key: 'P-1' })] }));
   const btn = host.querySelector('.pr-row .pr-row-main')!;
   expect(btn.tagName).toBe('BUTTON');
   expect(btn.getAttribute('type')).toBe('button');
@@ -225,7 +146,7 @@ test('rows are keyboard-operable with Enter and Space on the row button', () => 
 // interactive control nested in a button. Now the row is a plain container,
 // the button holds only key + summary, and the link is its sibling.
 test('the row button contains no links, and the PR link is a sibling tab stop', () => {
-  mountList(data({ in_progress: [item({ key: 'P-1', pr: pr() })] }));
+  mountList(data({ 'In Progress': [item({ key: 'P-1', pr: pr() })] }));
   const row = host.querySelector('.pr-row')!;
   expect(row.getAttribute('role')).toBeNull();
   expect(row.hasAttribute('tabindex')).toBe(false);
@@ -241,7 +162,7 @@ test('the row button contains no links, and the PR link is a sibling tab stop', 
 
 test('the search input has an accessible name', () => {
   function Harness() {
-    const b = useBoardFilter(data(), vi.fn(async () => {}), false);
+    const b = useBoardFilter(data());
     return h(BoardFilterBar, { board: b });
   }
   host = document.createElement('div');
@@ -250,9 +171,9 @@ test('the search input has an accessible name', () => {
   expect(host.querySelector('.filter-input')!.getAttribute('aria-label')).toBe('Search cards');
 });
 
-test('CI failing outranks a merged pill, and unread comments outrank both', () => {
+test('CI failing and unread comments wear the attention pill; the PR badge sits beside it', () => {
   mountList(data({
-    in_progress: [
+    'In Progress': [
       item({ key: 'P-1', pr: pr({ ciStatus: 'failing' }) }),
       item({ key: 'P-2', pr: pr({ state: 'merged' }) }),
       item({ key: 'P-3', pr: pr({ state: 'merged' }), newComments: [{ source: 'github', author: 'a', body: 'b', createdAt: null }] }),
@@ -260,17 +181,37 @@ test('CI failing outranks a merged pill, and unread comments outrank both', () =
   }));
 
   const pills = [...host.querySelectorAll('.pill')].map(p => p.textContent);
-  expect(pills).toEqual(['CI Failing', 'Merged', '1 new comment']);
+  expect(pills).toEqual(['Open · CI ✗', 'CI Failing', 'Merged', 'Merged', '1 new comment']);
 });
 
-// The server keeps these cards in QA Ready rather than evicting them to Needs
-// Attention, so the pill is the only board-level trace of the missing QA
-// instructions.
-test('a QA Ready card missing QA instructions wears a pill instead of moving column', () => {
-  mountList(data({
-    qa_ready: [item({ key: 'P-1', bucket: 'qa_ready', attention: ['missing_qa_instructions'] })],
-  }));
+// #171: key, title, fix version and a compact PR badge on every card.
+test('a card shows its fix version and PR badge', () => {
+  mountList(data({ 'In Test': [item({ key: 'P-1', jiraStatus: 'In Test', fixVersions: ['2026.9', '2026.10'], pr: pr({ reviewState: 'approved' }) })] }));
+  const row = host.querySelector('.pr-row')!;
+  expect(row.textContent).toContain('P-1');
+  expect(row.textContent).toContain('Fix the thing');
+  expect([...row.querySelectorAll('.pill')].map(p => p.textContent)).toEqual(['2026.9, 2026.10', 'Open · CI ✓ · Approved']);
+});
+
+test('prBadge: draft/open/merged/closed, with CI and review only while open', () => {
+  expect(prBadge(pr({ isDraft: true, ciStatus: 'pending', reviewState: 'none' }))).toEqual({ text: 'Draft · CI …', cls: 'pill pill--muted' });
+  expect(prBadge(pr({ ciStatus: 'failing', reviewState: 'changes_requested' })).text).toBe('Open · CI ✗ · Changes requested');
+  expect(prBadge(pr({ ciStatus: 'unknown', reviewState: 'review_required' })).text).toBe('Open · Review required');
+  expect(prBadge(pr({ state: 'merged', reviewState: 'approved' }))).toEqual({ text: 'Merged', cls: 'pill pill--green' });
+  expect(prBadge(pr({ state: 'closed' })).text).toBe('Closed');
+});
+
+test('a card missing QA instructions wears a pill', () => {
+  mountList(data({ 'In Test': [item({ key: 'P-1', jiraStatus: 'In Test', attention: ['missing_qa_instructions'] })] }));
   expect([...host.querySelectorAll('.pill')].map(p => p.textContent)).toEqual(['No QA Instructions']);
+});
+
+test('groups render in the order the server sent them, one section each', () => {
+  mountList(data({ 'Code Review': [item({ key: 'P-2' })], 'In Progress': [item({ key: 'P-1' }), item({ key: 'P-3' })] }));
+  const sections = [...host.querySelectorAll('section.pr-section')];
+  expect(sections.map(s => s.querySelector('.pr-section-title')!.textContent)).toEqual(['Code Review', 'In Progress']);
+  expect(sections.map(s => s.id)).toEqual(['status-code-review', 'status-in-progress']);
+  expect(sections[1]!.querySelector('.pr-section-count')!.textContent).toBe('2');
 });
 
 test('an empty board renders the empty state instead of empty sections', () => {
@@ -279,35 +220,28 @@ test('an empty board renders the empty state instead of empty sections', () => {
   expect(host.querySelectorAll('.pr-section')).toHaveLength(0);
 });
 
-test('stat cards link to their section only when the bucket has cards', () => {
-  const d = data({ in_progress: [item()] });
+test('Done cards sit collapsed at the bottom, newest 20, with a link to the rest', () => {
+  const d = data({ 'In Progress': [item()] });
+  d.doneCards = Array.from({ length: 25 }, (_, i) => ({ key: `D-${i}`, summary: `Done ${i}`, jiraStatus: 'Done', jiraUrl: `https://j/browse/D-${i}`, pr: null, doneAt: null }));
+  d.doneTotal = 25;
+  mountList(d);
+  const done = host.querySelector('details.board-done')!;
+  expect(host.querySelector('.pr-list')!.lastElementChild).toBe(done);
+  expect(done.hasAttribute('open')).toBe(false);
+  expect(done.querySelector('summary')!.textContent).toContain('25');
+  expect(done.querySelectorAll('.pr-row-id')).toHaveLength(20);
+  expect(done.querySelector('a[href="/done"]')!.textContent).toBe('All 25 on the Done page');
+});
+
+test('stat cards: one per group linking to its section, then Done', () => {
+  const d = data({ 'In Progress': [item()], 'Code Review': [item({ key: 'P-2' })] });
   host = document.createElement('div');
   act(() => { render(h(BoardStats, { data: d }), host); });
 
   const cards = [...host.querySelectorAll('.stat-card')];
-  const inProgress = cards.find(c => c.textContent?.includes('In Progress'))!;
-  const mergeable = cards.find(c => c.textContent?.includes('Mergeable'))!;
-  expect(inProgress.tagName).toBe('A');
-  expect(inProgress.getAttribute('href')).toBe('#in_progress');
-  // Empty bucket: a plain span, not a dead link to a section that won't render.
-  expect(mergeable.tagName).toBe('SPAN');
-  expect(mergeable.hasAttribute('href')).toBe(false);
-});
-
-test('the Blocked stat card links only when there are blocked cards', () => {
-  const empty = data();
-  host = document.createElement('div');
-  act(() => { render(h(BoardStats, { data: empty }), host); });
-  const emptyBlocked = [...host.querySelectorAll('.stat-card')].find(c => c.textContent?.includes('Blocked'))!;
-  expect(emptyBlocked.tagName).toBe('SPAN');
-
-  const withBlocked = data();
-  withBlocked.blocked = [{ key: 'P-9', summary: 'Waiting', jiraUrl: 'https://j/browse/P-9', createdAt: '2026-07-01T00:00:00Z' }];
-  host = document.createElement('div');
-  act(() => { render(h(BoardStats, { data: withBlocked }), host); });
-  const linked = [...host.querySelectorAll('.stat-card')].find(c => c.textContent?.includes('Blocked'))!;
-  expect(linked.tagName).toBe('A');
-  expect(linked.getAttribute('href')).toBe('#blocked');
+  expect(cards.map(c => c.querySelector('.stat-label')!.textContent)).toEqual(['In Progress', 'Code Review', 'Done', 'Filed by me']);
+  expect(cards[0]!.getAttribute('href')).toBe('#status-in-progress');
+  expect(cards[1]!.getAttribute('href')).toBe('#status-code-review');
 });
 
 test('the Filed by me stat card always links to /filed', () => {

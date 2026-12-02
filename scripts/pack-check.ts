@@ -46,7 +46,7 @@ try {
   writeFileSync(join(home, 'config.json'), JSON.stringify({
     jira: { projectKey: 'DEMO', accountId: 'demo' }, github: { org: 'acme', username: 'demo', repos: ['webapp'] }, demo: true, port,
   }));
-  assert.match(sh(bin('devhud'), ['refresh'], env), /Needs Attention/);
+  assert.match(sh(bin('devhud'), ['refresh'], env), /In Progress \(\d+\):/);
   assert.match(sh(bin('devhud'), ['todo'], env), /TODO \(\d+\)/);
 
   // The server: serves the built SPA and the API from the installed package.

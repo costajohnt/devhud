@@ -165,21 +165,6 @@ test('a held horizon never moves a card\'s seen horizon backward', () => {
   expect(cardState(state, 'P-1').lastSeenPr).toBe('2026-07-15T00:00:00.000Z');
 });
 
-// PR #132 review: with the In Test pin wipe gone, an In QA pin outranked the
-// In Test Jira-comment routing, so QA's question left the card in In QA.
-test('QA waiting on the developer outranks an In QA pin', () => {
-  const state = upgraded();
-  const inTest = card({ status: 'In Test' });
-  build(state, [inTest], [], { dataAsOf: '2026-07-10T00:00:00.000Z' });
-  applyAction({ state, config, type: 'move', key: 'P-1', bucket: 'in_qa' });
-  build(state, [inTest], []);
-  expect(state.snapshot!.buckets.in_qa.map(i => i.key)).toEqual(['P-1']);
-  const asked = card({ status: 'In Test', comments: [{ id: 'q', author: 'qa', authorId: 'qa', body: 'fails on staging', createdAt: new Date(Date.now() + 60_000).toISOString() }] });
-  build(state, [asked], []);
-  expect(state.snapshot!.buckets.needs_attention.map(i => i.key)).toEqual(['P-1']);
-  expect(cardState(state, 'P-1').override).toBe('in_qa');
-});
-
 // PR #132 review: an off-board card cleared ownPrs acks for a PR that an
 // on-board card still links, depending on card order.
 test('an off-board card does not clear acks of a PR an on-board card still links', () => {
@@ -201,8 +186,8 @@ test('an off-board card does not clear acks of a PR an on-board card still links
 test('card state unseen for the retention window is pruned; a failed Jira fetch prunes nothing', () => {
   const state = upgraded();
   const old = new Date(Date.now() - 91 * 86_400_000).toISOString();
-  state.cards['P-9'] = { lastSeenPr: null, lastSeenJira: null, override: 'in_qa', overrideAt: null, lastSeenAt: old };
-  state.cards['P-8'] = { lastSeenPr: null, lastSeenJira: null, override: null, overrideAt: null };
+  state.cards['P-9'] = { lastSeenPr: null, lastSeenJira: null, lastSeenAt: old };
+  state.cards['P-8'] = { lastSeenPr: null, lastSeenJira: null };
   state.snapshot = buildSnapshot({ cards: [card()], prs: [], state, config, errors: { jira: 'down' } });
   expect(state.cards['P-9']).toBeDefined();
   state.snapshot = buildSnapshot({ cards: [card()], prs: [], state, config, errors: {} });

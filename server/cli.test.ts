@@ -34,12 +34,11 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
 }
 const config = makeConfig();
 
-function needsAttentionItem(overrides: Partial<Item> = {}): Item {
+function boardItem(overrides: Partial<Item> = {}): Item {
   return {
-    key: 'P-1', summary: 'S', jiraStatus: 'In Progress', jiraUrl: 'https://x/browse/P-1', bucket: 'needs_attention',
+    key: 'P-1', summary: 'S', jiraStatus: 'In Progress', jiraUrl: 'https://x/browse/P-1',
     attention: ['ci_failing'], newComments: [], comments: [], pr: null,
     createdAt: '2026-07-01T00:00:00Z', updatedAt: '2026-07-01T00:00:00Z', daysSinceActivity: 0,
-    pinned: false, pinnedAt: null,
     ...overrides,
   };
 }
@@ -47,8 +46,7 @@ function needsAttentionItem(overrides: Partial<Item> = {}): Item {
 function makeSnapshot(overrides: Partial<Snapshot> = {}): Snapshot {
   return {
     updatedAt: 'x', errors: { jira: null, github: null }, queue: [], reviewRequests: [],
-    buckets: { needs_attention: [], in_progress: [], self_review: [], waiting_review: [], mergeable: [], qa_ready: [], in_qa: [] },
-    todo: [], blocked: [], filed: [], unlinkedPrs: [],
+    groups: [], filed: [], unlinkedPrs: [],
     doneCards: [], doneTotal: 0, newlyDone: [], recentActivity: [],
     prLog: [],
     ...overrides,
@@ -88,7 +86,7 @@ test('status --json in direct mode against a populated temp state file returns t
   const statePath = tempStatePath();
   const state = emptyState();
   state.snapshot = makeSnapshot({
-    buckets: { needs_attention: [needsAttentionItem()], in_progress: [], self_review: [], waiting_review: [], mergeable: [], qa_ready: [], in_qa: [] },
+    groups: [{ status: 'In Progress', items: [boardItem()] }],
     doneTotal: 3,
   });
   saveState(statePath, state);
@@ -97,29 +95,26 @@ test('status --json in direct mode against a populated temp state file returns t
   expect(JSON.parse(out).doneTotal).toBe(3);
 });
 
-test('status human output includes needs-attention rows with key/summary/reasons', () => {
+test('status human output lists each status group with key/summary/reasons', () => {
   const out = formatStatus(makeSnapshot({
-    buckets: { needs_attention: [needsAttentionItem({ summary: 'Fix it' })], in_progress: [], self_review: [], waiting_review: [], mergeable: [], qa_ready: [], in_qa: [] },
-    todo: [{ key: 'T-1', summary: '', jiraUrl: '', createdAt: null }, { key: 'T-2', summary: '', jiraUrl: '', createdAt: null }],
+    groups: [{ status: 'In Progress', items: [boardItem({ summary: 'Fix it' })] }],
     doneTotal: 5,
   }));
-  expect(out).toContain('Needs Attention: 1');
-  expect(out).toContain('Todo: 2  Blocked: 0  Done: 5');
-  expect(out).toContain('P-1  Fix it  [ci_failing]');
+  expect(out).toBe('In Progress (1):\n  P-1  Fix it  [ci_failing]\nDone: 5');
 });
 
-test('ack via the shared action function persists a bucket change to disk (direct mode)', async () => {
+test('ack via the shared action function persists to disk (direct mode)', async () => {
   const statePath = tempStatePath();
   const state = emptyState();
   state.snapshot = makeSnapshot({
     updatedAt: '2026-07-01T00:00:00Z',
-    buckets: { needs_attention: [needsAttentionItem({ summary: 'S' })], in_progress: [], self_review: [], waiting_review: [], mergeable: [], qa_ready: [], in_qa: [] },
+    groups: [{ status: 'In Progress', items: [boardItem({ summary: 'S' })] }],
   });
   saveState(statePath, state);
 
   const { code, out } = await run(['ack', 'P-1'], { config, statePath, viaServer: false });
   expect(code).toBe(0);
-  expect(out).toBe('P-1 -> in_progress');
+  expect(out).toBe('P-1: acknowledged (In Progress)');
 
   const reloaded = loadState(statePath);
   expect(reloaded.cards['P-1']!.lastSeenPr).toBe('2026-07-01T00:00:00Z');
@@ -149,18 +144,6 @@ test('refresh --json in direct mode emits pure JSON on stdout (refresh()\'s own 
   }
 });
 
-test('move --json in direct mode reports the resulting bucket', async () => {
-  const statePath = tempStatePath();
-  const state = emptyState();
-  state.snapshot = makeSnapshot({
-    buckets: { needs_attention: [], in_progress: [needsAttentionItem({ key: 'P-2', bucket: 'in_progress', attention: [] })], self_review: [], waiting_review: [], mergeable: [], qa_ready: [], in_qa: [] },
-  });
-  saveState(statePath, state);
-  const { code, out } = await run(['move', 'P-2', 'in_qa', '--json'], { config, statePath, viaServer: false });
-  expect(code).toBe(0);
-  expect(JSON.parse(out)).toEqual({ ok: true, key: 'P-2', bucket: 'in_qa' });
-});
-
 test('ack on an unknown key is a no-op that still exits 0', async () => {
   const statePath = tempStatePath();
   const { code, out } = await run(['ack', 'GHOST-1'], { config, statePath, viaServer: false });
@@ -168,18 +151,11 @@ test('ack on an unknown key is a no-op that still exits 0', async () => {
   expect(out).toBe('GHOST-1: not currently on the board');
 });
 
-test('move with an invalid bucket exits 1 with the server-side error', async () => {
-  const statePath = tempStatePath();
-  const { code, err } = await run(['move', 'P-1', 'needs_attention'], { config, statePath, viaServer: false });
-  expect(code).toBe(1);
-  expect(err).toContain('bucket must be one of');
-});
-
 test('direct-mode ack refuses when a server.pid exists for a live process (split-brain guard)', async () => {
   const statePath = tempStatePath();
   const state = emptyState();
   state.snapshot = makeSnapshot({
-    buckets: { needs_attention: [needsAttentionItem({ attention: [] })], in_progress: [], self_review: [], waiting_review: [], mergeable: [], qa_ready: [], in_qa: [] },
+    groups: [{ status: 'In Progress', items: [boardItem({ attention: [] })] }],
   });
   saveState(statePath, state);
   writeFileSync(join(dirname(statePath), 'server.pid'), JSON.stringify({ pid: process.pid, port: FREE_PORT, startedAt: 'x' }));
@@ -211,7 +187,7 @@ test('a stale server.pid (dead process) does not block direct-mode writes', asyn
   const statePath = tempStatePath();
   const state = emptyState();
   state.snapshot = makeSnapshot({
-    buckets: { needs_attention: [needsAttentionItem({ attention: [] })], in_progress: [], self_review: [], waiting_review: [], mergeable: [], qa_ready: [], in_qa: [] },
+    groups: [{ status: 'In Progress', items: [boardItem({ attention: [] })] }],
   });
   saveState(statePath, state);
   // A pid essentially guaranteed not to be alive.
@@ -221,7 +197,7 @@ test('a stale server.pid (dead process) does not block direct-mode writes', asyn
   writeFileSync(join(dirname(statePath), 'server.pid'), JSON.stringify({ pid: 2147483647, port: FREE_PORT, startedAt: 'x' }));
   const { code, out } = await run(['ack', 'P-1'], { config, statePath, viaServer: false });
   expect(code).toBe(0);
-  expect(out).toBe('P-1 -> in_progress');
+  expect(out).toBe('P-1: acknowledged (In Progress)');
 });
 
 test('transition in direct mode against demo config prints a clean demo-refusal message (not an error)', async () => {
@@ -298,13 +274,21 @@ test('exit code 1 for an unknown command', async () => {
   expect(err).toContain('Unknown command: bogus');
 });
 
-test('exit code 1 when ack/move is called without a KEY argument', async () => {
+test('exit code 1 when ack is called without a KEY argument', async () => {
   const ack = await run(['ack'], { config, statePath: tempStatePath(), viaServer: false });
   expect(ack.code).toBe(1);
   expect(ack.err).toContain('usage: devhud ack <KEY>');
-  const move = await run(['move'], { config, statePath: tempStatePath(), viaServer: false });
-  expect(move.code).toBe(1);
-  expect(move.err).toContain('usage: devhud move <KEY> <bucket>');
+});
+
+// Pins went with the bucket board (#171).
+test('move and unpin are unknown commands', async () => {
+  for (const cmd of ['move', 'unpin']) {
+    const r = await run([cmd, 'P-1', 'in_qa'], { config, statePath: tempStatePath(), viaServer: false });
+    expect(r.code).toBe(1);
+    expect(r.err).toContain(`Unknown command: ${cmd}`);
+  }
+  const help = await run(['--help'], { config, statePath: tempStatePath() });
+  expect(help.out).not.toMatch(/devhud (move|unpin)/);
 });
 
 test('--help / no command prints usage; exit 0 with --help, exit 1 with no command', async () => {
@@ -330,7 +314,7 @@ beforeAll(async () => {
   writeFileSync(join(webDist, 'index.html'), '<html>app</html>');
   const state = emptyState();
   state.snapshot = makeSnapshot({
-    buckets: { needs_attention: [needsAttentionItem({ key: 'P-9', summary: 'S' })], in_progress: [], self_review: [], waiting_review: [], mergeable: [], qa_ready: [], in_qa: [] },
+    groups: [{ status: 'In Progress', items: [boardItem({ key: 'P-9', summary: 'S' })] }],
     doneTotal: 7,
   });
   saveState(statePath, state);
@@ -353,11 +337,11 @@ test('status goes through the HTTP transport when a server is listening on the c
   expect(JSON.parse(out).doneTotal).toBe(7);
 });
 
-test('ack goes through the HTTP transport and reports the resulting bucket', async () => {
+test('ack goes through the HTTP transport and reports the card status', async () => {
   const { code, out, err } = await run(['ack', 'P-9'], { config: serverConfig, statePath: pidOnlyStatePath, probeTimeoutMs: SLOW_PROBE_MS });
   expect(code).toBe(0);
   expect(err).toBe('via server');
-  expect(out).toBe('P-9 -> in_progress');
+  expect(out).toBe('P-9: acknowledged (In Progress)');
 });
 
 // A minimal double answering the probe (GET /api/data -> 200) but failing
@@ -407,36 +391,6 @@ test('open refuses and sends no token to a listener that fails the probe challen
   } finally {
     squatter.close();
   }
-});
-
-test('unpin --json in direct mode releases the pin and reports the derived bucket', async () => {
-  const statePath = tempStatePath();
-  const state = emptyState();
-  state.snapshot = makeSnapshot({
-    buckets: { needs_attention: [], in_progress: [], self_review: [], waiting_review: [], mergeable: [], qa_ready: [],
-      in_qa: [needsAttentionItem({ key: 'P-2', bucket: 'in_qa', attention: [], pinned: true, pinnedAt: '2026-07-01T00:00:00Z' })] },
-  });
-  state.cards['P-2'] = { lastSeenPr: null, lastSeenJira: null, override: 'in_qa', overrideAt: '2026-07-01T00:00:00Z' };
-  saveState(statePath, state);
-
-  const { code, out } = await run(['unpin', 'P-2', '--json'], { config, statePath, viaServer: false });
-  expect(code).toBe(0);
-  expect(JSON.parse(out)).toEqual({ ok: true, key: 'P-2', bucket: 'in_progress', wasPinned: true });
-  expect(loadState(statePath).cards['P-2']?.override).toBeNull();
-});
-
-test('unpin on an unpinned card says so instead of claiming a move', async () => {
-  const statePath = tempStatePath();
-  const state = emptyState();
-  state.snapshot = makeSnapshot({
-    buckets: { needs_attention: [], in_progress: [needsAttentionItem({ key: 'P-3', bucket: 'in_progress', attention: [] })],
-      self_review: [], waiting_review: [], mergeable: [], qa_ready: [], in_qa: [] },
-  });
-  saveState(statePath, state);
-
-  const { code, out } = await run(['unpin', 'P-3'], { config, statePath, viaServer: false });
-  expect(code).toBe(0);
-  expect(out).toBe('P-3: was not pinned (in in_progress)');
 });
 
 test('parseCli: free-text write commands keep their text verbatim, including option-looking words (L5)', () => {
@@ -490,13 +444,13 @@ test('pr-comment with a bare repo name sends the org-qualified repo and the verb
 
 // Review finding: a state file from before the queue existed migrates to
 // queue: [], and direct mode used to print "Nothing needs you" until the
-// next refresh. opSnapshot rebuilds it from the buckets.
+// next refresh. opSnapshot rebuilds it from the groups.
 test('todo in direct mode rebuilds the queue from a pre-queue snapshot', async () => {
   const statePath = tempStatePath();
   const state = emptyState();
   const pr = { repo: 'o/r', number: 4, url: 'https://gh/pr/4', branch: 'b', state: 'open' as const, ciStatus: 'failing' as const, reviewState: 'none' as const };
   state.snapshot = makeSnapshot({
-    buckets: { needs_attention: [needsAttentionItem({ pr })], in_progress: [], self_review: [], waiting_review: [], mergeable: [], qa_ready: [], in_qa: [] },
+    groups: [{ status: 'In Progress', items: [boardItem({ pr })] }],
   });
   state.snapshot.queue = [];
   saveState(statePath, state);

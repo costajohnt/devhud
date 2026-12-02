@@ -2,10 +2,10 @@ import { cardState } from './state.ts';
 import { linkPrsToCards, unlinked } from './link.ts';
 import { buildQueue } from './queue.ts';
 import { PR_ACK_REASONS, REASONS, isReason } from './reasons.ts';
-import { CARD_STATE_RETENTION_DAYS, prAttention, applyAcks, classifyCard, markReachedTest, isTodo, isDone, isCanceled, isBlocked, githubNewComment, jiraNewComment } from './classify.ts';
+import { CARD_STATE_RETENTION_DAYS, prAttention, applyAcks, classifyCard, markReachedTest, isTodo, isDone, isCanceled, isBlocked, githubNewComment, jiraNewComment, statusGroups } from './classify.ts';
 import { fetchJiraCards, fetchFiledCards, doneWatermark } from './jira.ts';
 import { fetchPrs, fetchReviewRequests, enrichPr, isThrottleMessage, resetGithubStats, formatGithubStats } from './github.ts';
-import type { Card, Pr, PrRef, State, Config, Snapshot, Bucket, Item, ActivityEntry, PrLogEntry, NewComment, FiledCard, FiledMeta, ReviewRequest, DoneCard, QueueEntry } from './types.ts';
+import type { Card, Pr, PrRef, State, Config, Snapshot, Item, ActivityEntry, PrLogEntry, NewComment, FiledCard, FiledMeta, ReviewRequest, DoneCard, QueueEntry } from './types.ts';
 
 // Stateful reasons classify derives from the Jira card alone.
 const JIRA_ONLY_REASONS = new Set<string>(['missing_qa_instructions', 'missing_fix_version']);
@@ -17,7 +17,7 @@ const DAY = 86400000;
 // is the safety margin against a double celebration. See the prune in
 // pruneState.
 export const CELEBRATION_RETENTION_DAYS = 90;
-// Per-card state (pins, horizons, acks) for a card absent from every fetch
+// Per-card state (horizons, acks) for a card absent from every fetch
 // for CARD_STATE_RETENTION_DAYS (classify.ts) is dropped; a card that comes
 // back starts fresh (audit M20).
 export { CARD_STATE_RETENTION_DAYS };
@@ -119,7 +119,8 @@ export function buildSnapshot({ cards, prs, state, config, errors, degradedPrRep
     return { ...rr, dismissed: !!d && !(Date.parse(rr.updatedAt) > Date.parse(d)) };
   });
 
-  const { buckets, todo, blocked, newlyDone } = board;
+  const { items, newlyDone } = board;
+  const groups = statusGroups(items, config.jira.statusOrder);
   const statuses = config.jira.statuses;
 
   // Stamp state-reason entries the queue shows for the first time. The first
@@ -127,22 +128,22 @@ export function buildSnapshot({ cards, prs, state, config, errors, degradedPrRep
   // so nothing on an upgraded board jumps to "just now".
   const firstQueueSeen = state.queueSeen === undefined;
   state.queueSeen ??= {};
-  const unstamped = buildQueue(buckets, statuses, requests, unlinkedPrs);
+  const unstamped = buildQueue(groups, statuses, requests, unlinkedPrs);
   // A card that just linked a card-less PR carries on that PR's wait.
-  const prRef = new Map(Object.values(buckets).flat().flatMap(i => i.pr ? [[i.key, `${i.pr.repo}#${i.pr.number}`] as const] : []));
+  const prRef = new Map(items.flatMap(i => i.pr ? [[i.key, `${i.pr.repo}#${i.pr.number}`] as const] : []));
   for (const e of unstamped) {
     if (!isReason(e.reason) || !REASONS[e.reason].stateful) continue;
     const ref = prRef.get(e.key);
     state.queueSeen[e.id] ??= (ref && state.queueSeen[`${ref}:${e.reason}`]) || (firstQueueSeen ? (e.at ?? nowIso) : nowIso);
   }
 
-  pruneState({ state, cards, prs, nowIso, jiraFailed: !!errors.jira, doneCards: board.doneCards, degraded, reviewRequests, degradedRequestRepos, queue: unstamped, buckets });
+  pruneState({ state, cards, prs, nowIso, jiraFailed: !!errors.jira, doneCards: board.doneCards, degraded, reviewRequests, degradedRequestRepos, queue: unstamped, items });
 
   return {
     updatedAt: new Date().toISOString(),
     dataAsOf,
     errors: { jira: errors.jira ?? null, github: errors.github ?? null },
-    buckets, queue: buildQueue(buckets, statuses, requests, unlinkedPrs, state.queueSeen), reviewRequests: requests, todo, blocked,
+    groups, queue: buildQueue(groups, statuses, requests, unlinkedPrs, state.queueSeen), reviewRequests: requests,
     unlinkedPrs,
     // Done page and counter both come from the lifetime ledger, so they agree
     // by construction. Deriving the count from a single refresh made it shrink
@@ -150,15 +151,16 @@ export function buildSnapshot({ cards, prs, state, config, errors, degradedPrRep
     // append-only doneCelebrated ledger let it drift above the rows (a header
     // reading 32 over a 4-row table). doneCelebrated stays scoped to the one
     // job it is good for: celebrate-once dedup via newlyDone.
-    doneCards: doneLedger, doneTotal: doneLedger.length, newlyDone, recentActivity: buildActivity(prs, buckets),
+    doneCards: doneLedger, doneTotal: doneLedger.length, newlyDone, recentActivity: buildActivity(prs, items),
     prLog: Object.values(state.prLog) as PrLogEntry[],
     filed: filed ?? [],
   };
 }
 
-// Routes every fetched card: off the board (canceled, Todo, Blocked, Done)
-// or into a bucket via classifyCard, syncing each card's seen horizon and PR
-// acks with state.ownPrs on the way.
+// Routes every fetched card: dropped (canceled), to the Done ledger, onto the
+// board as-is (Blocked, or To Do with no PR), or onto the board through
+// classifyCard, syncing each card's seen horizon and PR acks with
+// state.ownPrs on the way.
 function classifyCards({ cards, linked, state, config, degraded }: {
   cards: Card[]; linked: Map<string, Pr>; state: State; config: Config; degraded: Degraded;
 }) {
@@ -168,9 +170,17 @@ function classifyCards({ cards, linked, state, config, degraded }: {
   // are treated as "self" in classifyCard's new-comments check (#108).
   const usernames = config.github.usernames;
   const ignoreAuthors = config.ignoreAuthors ?? [];
-  const buckets: Record<Bucket, Item[]> = { needs_attention: [], in_progress: [], self_review: [], waiting_review: [], mergeable: [], qa_ready: [], in_qa: [] };
-  const todo: Snapshot['todo'] = [];
-  const blocked: Snapshot['blocked'] = [];
+  const items: Item[] = [];
+  const toItem = (card: Card, pr: Pr | null, attention: string[], newComments: NewComment[]): Item => {
+    const lastTs = [card.updatedAt, pr?.updatedAt].filter((x): x is string => Boolean(x)).sort().pop();
+    return {
+      key: card.key, summary: card.summary, jiraStatus: card.status, jiraUrl: card.url,
+      fixVersions: card.fixVersions ?? [],
+      attention, newComments, comments: itemComments(card, pr), pr: prView(pr),
+      createdAt: card.createdAt, updatedAt: card.updatedAt,
+      daysSinceActivity: lastTs ? Math.max(0, Math.floor((Date.now() - Date.parse(lastTs)) / DAY)) : null,
+    };
+  };
   const doneCards: DoneCard[] = [], newlyDone: string[] = [];
   // Cards seen this refresh that are NOT done (reopened, or canceled after
   // reaching Done). They must leave the lifetime ledger, or a card QA kicks
@@ -184,8 +194,8 @@ function classifyCards({ cards, linked, state, config, degraded }: {
   const ownPrs = state.ownPrs!;
   const later = (a: string | null | undefined, b: string | null | undefined): string | null =>
     !a ? b ?? null : !b ? a : Date.parse(b) > Date.parse(a) ? b : a;
-  // PRs linked by a card that stays on the board this refresh. An off-board
-  // card must not clear the acks of a PR another on-board card still links.
+  // PRs linked by a card classifyCard sees this refresh. An unclassified
+  // card must not clear the acks of a PR a classified card still links.
   const onBoardRefs = new Set<string>();
   for (const card of cards) {
     const pr = linked.get(card.key);
@@ -193,14 +203,14 @@ function classifyCards({ cards, linked, state, config, degraded }: {
   }
 
   for (const card of cards) {
-    // Canceled work is neither active nor complete — drop it from every bucket,
-    // the Todo list, the Done page, and all counts.
-    // Off-board routes (canceled/todo/blocked/done) never reach classifyCard, so its
+    // Canceled work is neither active nor complete — drop it from the board,
+    // the Done page, and all counts.
+    // Unclassified routes (canceled/todo/blocked/done) never reach classifyCard, so its
     // ack-pruning can't run for them; forget acks here so a card that later
-    // returns to the board (e.g. QA rejects a Done card back to In Progress)
+    // returns to classification (e.g. QA rejects a Done card back to In Progress)
     // re-triggers on a still-true reason instead of staying muted forever.
     // The test must match the routing below exactly: a To Do card with a
-    // linked PR stays on the board, and wiping its acks here un-acked it on
+    // linked PR is classified, and wiping its acks here un-acked it on
     // every refresh. The PR's own ack copy (ownPrs) is cleared too, or the
     // sync below merges the old acks back when the card returns.
     const pr = linked.get(card.key) ?? null;
@@ -213,12 +223,12 @@ function classifyCards({ cards, linked, state, config, degraded }: {
     }
     if (!isDone(card, statuses)) notDone.add(card.key);
     if (isCanceled(card, statuses)) continue;
-    // Blocked is name-only and more specific than the To Do category, so it
-    // wins if a project files the status under 'new'. Unlike todo, a linked
-    // PR does not keep the card on the board: Jira saying blocked is the
-    // lifecycle statement.
-    if (isBlocked(card, statuses)) { blocked.push({ key: card.key, summary: card.summary, jiraUrl: card.url, createdAt: card.createdAt }); continue; }
-    if (isTodo(card, statuses) && !pr) { todo.push({ key: card.key, summary: card.summary, jiraUrl: card.url, createdAt: card.createdAt }); continue; }
+    // Blocked and not-started (To Do, no PR) cards sit in their status group
+    // without attention reasons: they raised none before #171 and the queue
+    // must not change with the board. Unlike To Do, a linked PR does not make
+    // a Blocked card classified: Jira saying blocked is the lifecycle
+    // statement.
+    if (isBlocked(card, statuses) || (isTodo(card, statuses) && !pr)) { items.push(toItem(card, pr, [], [])); continue; }
     // lastSeenAt is stamped for every fetched card in pruneState.
     const cs = cardState(state, card.key);
 
@@ -258,24 +268,14 @@ function classifyCards({ cards, linked, state, config, degraded }: {
     }
     const prDegraded = degraded === 'all'
       || (degraded !== null && (pr ? degraded.has(pr.repo) : degraded.size > 0));
-    const { bucket, attention, newComments } = classifyCard({ card, pr, cs, statuses, username, usernames, ignoreAuthors, prDegraded, postedCommentIds: state.postedCommentIds ?? [] });
+    const { attention, newComments } = classifyCard({ card, pr, cs, statuses, username, usernames, ignoreAuthors, prDegraded, postedCommentIds: state.postedCommentIds ?? [] });
     if (prRef && pr?.state === 'open') {
       const acks = (cs.ackedReasons ?? []).filter(r => PR_ACK_REASONS.includes(r));
       ownPrs[prRef] = { lastSeenPr: cs.lastSeenPr, ackedReasons: acks.length ? acks : null };
     }
-    const lastTs = [card.updatedAt, pr?.updatedAt].filter((x): x is string => Boolean(x)).sort().pop();
-    buckets[bucket].push({
-      key: card.key, summary: card.summary, jiraStatus: card.status, jiraUrl: card.url,
-      fixVersions: card.fixVersions ?? [],
-      bucket, attention, newComments, comments: itemComments(card, pr), pr: prView(pr),
-      // Read after classifyCard, whose lastStatus rule clears a pin on a status
-      // transition, so this reflects the pin the board is actually honoring.
-      pinned: cs.override !== null, pinnedAt: cs.overrideAt,
-      createdAt: card.createdAt, updatedAt: card.updatedAt,
-      daysSinceActivity: lastTs ? Math.max(0, Math.floor((Date.now() - Date.parse(lastTs)) / DAY)) : null,
-    });
+    items.push(toItem(card, pr, attention, newComments));
   }
-  return { buckets, todo, blocked, doneCards, newlyDone, notDone };
+  return { items, doneCards, newlyDone, notDone };
 }
 
 // Lifetime Done ledger, oss-autopilot's mergedPRs pattern: store every Done
@@ -295,7 +295,7 @@ function mergeDoneLedger(state: State, doneCards: DoneCard[], notDone: Set<strin
 
 // Recent Activity: merges, closures and new comments from the last 7 days,
 // newest first.
-function buildActivity(prs: Pr[], buckets: Record<Bucket, Item[]>): ActivityEntry[] {
+function buildActivity(prs: Pr[], items: Item[]): ActivityEntry[] {
   const weekAgo = Date.now() - 7 * DAY;
 
   // Merged/closed PRs from the last 7 days still surface in Recent Activity as
@@ -315,17 +315,15 @@ function buildActivity(prs: Pr[], buckets: Record<Bucket, Item[]>): ActivityEntr
   // newComments already carries source/author/createdAt, so no re-scan of
   // cards/prs is needed. url follows the comment's source (PR vs Jira card).
   const commentActivity: ActivityEntry[] = [];
-  for (const bucketItems of Object.values(buckets)) {
-    for (const item of bucketItems) {
-      for (const c of item.newComments) {
-        if (!c.createdAt || Date.parse(c.createdAt) <= weekAgo) continue;
-        commentActivity.push({
-          type: 'comment',
-          label: `${item.key}: comment from ${c.author}`,
-          url: c.source === 'github' ? (item.pr?.url ?? item.jiraUrl) : item.jiraUrl,
-          date: c.createdAt,
-        });
-      }
+  for (const item of items) {
+    for (const c of item.newComments) {
+      if (!c.createdAt || Date.parse(c.createdAt) <= weekAgo) continue;
+      commentActivity.push({
+        type: 'comment',
+        label: `${item.key}: comment from ${c.author}`,
+        url: c.source === 'github' ? (item.pr?.url ?? item.jiraUrl) : item.jiraUrl,
+        date: c.createdAt,
+      });
     }
   }
   return [...mergedActivity, ...closedActivity, ...commentActivity]
@@ -358,13 +356,13 @@ function buildUnlinkedPrs({ prs, linked, state, config, degraded, initialSeen }:
 // Every retention rule for per-entity state, run once after the snapshot is
 // built. Each one skips whatever a failed source can't vouch for this
 // refresh, so an outage never reads as "gone".
-function pruneState({ state, cards, prs, nowIso, jiraFailed, doneCards, degraded, reviewRequests, degradedRequestRepos, queue, buckets }: {
+function pruneState({ state, cards, prs, nowIso, jiraFailed, doneCards, degraded, reviewRequests, degradedRequestRepos, queue, items }: {
   state: State; cards: Card[]; prs: Pr[]; nowIso: string; jiraFailed: boolean; doneCards: DoneCard[];
   degraded: Degraded; reviewRequests: ReviewRequest[]; degradedRequestRepos: Set<string> | 'all';
-  queue: QueueEntry[]; buckets: Record<Bucket, Item[]>;
+  queue: QueueEntry[]; items: Item[];
 }): void {
   // state.cards used to grow forever: every card ever classified, plus any
-  // key an ack or move named. Stamp the cards this fetch returned, give
+  // key an ack named. Stamp the cards this fetch returned, give
   // unstamped entries (older state files, acks on unknown keys) a first
   // sighting, and drop entries unseen for the retention window. No deletes
   // when the Jira fetch failed (the cards then came from lastCards); those
@@ -431,7 +429,7 @@ function pruneState({ state, cards, prs, nowIso, jiraFailed, doneCards, degraded
   // permanently broken repo can't keep them forever.
   if (!jiraFailed && degraded !== 'all') {
     const live = new Set(queue.map(e => e.id));
-    const boardPr = new Map(Object.values(buckets).flat().map(i => [i.key, i.pr?.repo ?? null]));
+    const boardPr = new Map(items.map(i => [i.key, i.pr?.repo ?? null]));
     for (const id of Object.keys(state.queueSeen!)) {
       if (live.has(id)) continue;
       const key = id.slice(0, id.lastIndexOf(':'));
@@ -461,7 +459,7 @@ function enrichmentUnconfirmed(last: Pr): boolean {
 
 // While the base branch's CI is still running, discovery cannot say whether a
 // failing PR's red checks are its own (#86). Keep the previous refresh's
-// verdict for the same PR rather than flipping the card into Needs Attention
+// verdict for the same PR rather than flagging ci_failing
 // for the length of the base run; with no earlier verdict, ciBasePending
 // alone makes classify hold off. Only a known verdict is carried: an earlier
 // unknown has nothing to add.
