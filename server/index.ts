@@ -8,7 +8,7 @@ import { loadConfig } from './config.ts';
 import { loadState, saveState, emptySnapshot } from './state.ts';
 import { refresh } from './refresh.ts';
 import { applyAction } from './actions.ts';
-import { performWrite, autoTransitionMergedCards } from './writeback.ts';
+import { performWrite, autoTransitionCards } from './writeback.ts';
 import { writePidFile, newApiToken, writeApiToken, apiTokenPath, probeProof, PROBE_NONCE_RE, TOKEN_HEADER } from './transport.ts';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import type { Config, State, Snapshot } from './types.ts';
@@ -176,9 +176,9 @@ export function createSseFanout<C extends SseClient>() {
 // the scheduled loop (short interval + stub) without network or module
 // mocking — same convention as performWrite's refreshFn.
 // `autoTransitionFn` is injectable for the same reason (M5 ordering tests).
-export function createServer({ config, statePath, webDist, configPath, refreshFn = refresh, autoTransitionFn = autoTransitionMergedCards, apiToken }: {
+export function createServer({ config, statePath, webDist, configPath, refreshFn = refresh, autoTransitionFn = autoTransitionCards, apiToken }: {
   config: Config; statePath: string; webDist: string; configPath?: string; refreshFn?: typeof refresh;
-  autoTransitionFn?: typeof autoTransitionMergedCards;
+  autoTransitionFn?: typeof autoTransitionCards;
   // When set, every /api/* request must carry it (x-devhud-token header or
   // the devhud_token cookie) and the dashboard page needs the cookie. The
   // real server always sets it (main below); omitted only by tests that
@@ -448,8 +448,8 @@ export function createServer({ config, statePath, webDist, configPath, refreshFn
   const tick = async () => {
     try {
       let snapshot = await refreshFn({ config, state });
-      // Auto-transition merged cards if configured, BEFORE the save and the
-      // broadcast (M5): broadcasting first showed a just-merged card still
+      // Auto-transition cards if configured (merged -> In Test, started ->
+      // In Progress), BEFORE the save and the broadcast (M5): broadcasting first showed a just-merged card still
       // flagged (and notified hidden tabs about it) for a whole interval.
       // Direct transitionCard() calls (not performWrite) avoid one refresh
       // per card; instead, if anything moved, one more refresh picks up the

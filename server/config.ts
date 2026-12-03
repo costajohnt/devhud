@@ -38,6 +38,7 @@ interface RawConfig {
   writeEnabled?: boolean;
   mcpWriteEnabled?: boolean;
   autoTransitionMerged?: boolean;
+  autoTransitionStarted?: unknown;
   autoTransition?: { multiPrLabel?: unknown; fixVersionByBaseBranch?: unknown; qaTemplate?: unknown };
   refreshIntervalSeconds?: number;
   ignoreAuthors?: string[];
@@ -265,6 +266,12 @@ export function loadConfig(path: string = CONFIG_PATH): Config {
     throw new Error(`config at ${path} has an invalid "jira.statusOrder" (${JSON.stringify(statusOrder)}); must be a list of status names`);
   }
 
+  // A boolean, not anything truthy: "false" in quotes must not turn on an
+  // automatic write.
+  if (c.autoTransitionStarted !== undefined && typeof c.autoTransitionStarted !== 'boolean') {
+    throw new Error(`config at ${path} has an invalid "autoTransitionStarted" (${JSON.stringify(c.autoTransitionStarted)}); must be true or false`);
+  }
+
   // Off by default: write-back (Jira transitions/comments, PR comments) must
   // be explicitly opted into. See server/writeback.ts's checkWriteGate.
   return {
@@ -287,6 +294,7 @@ export function loadConfig(path: string = CONFIG_PATH): Config {
     writeEnabled: Boolean(c.writeEnabled),
     mcpWriteEnabled: Boolean(c.mcpWriteEnabled),
     autoTransitionMerged: Boolean(c.autoTransitionMerged),
+    autoTransitionStarted: c.autoTransitionStarted === true,
     autoTransition: parseAutoTransition(c.autoTransition, path),
     refreshIntervalSeconds: c.refreshIntervalSeconds,
     ignoreAuthors: Array.isArray(c.ignoreAuthors) ? c.ignoreAuthors : DEFAULT_IGNORE_AUTHORS,

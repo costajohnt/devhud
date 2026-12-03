@@ -592,6 +592,35 @@ export async function fetchPrs(cfg: GithubConfig): Promise<{ prs: Pr[]; errors: 
   return { prs, errors, failedRepos };
 }
 
+// Branches whose name contains `query` (GitHub matches it as a
+// case-insensitive substring), newest commit first: the auto-start trigger
+// for a card with no PR yet (#176). One request per repo, sent only by
+// autoTransitionStartedCards; each repo fails alone, like fetchPrs.
+// ponytail: 100 newest matching branches per repo; page if a project ever
+// keeps more than that open.
+const BRANCH_QUERY = `query($owner: String!, $name: String!, $q: String!) {
+  repository(owner: $owner, name: $name) {
+    refs(refPrefix: "refs/heads/", query: $q, first: 100, orderBy: { field: TAG_COMMIT_DATE, direction: DESC }) { nodes { name } }
+  }
+}`;
+
+export async function fetchBranches(cfg: GithubConfig, query: string): Promise<{ branches: { repo: string; name: string }[]; errors: string[] }> {
+  const branches: { repo: string; name: string }[] = [];
+  const errors: string[] = [];
+  for (const repo of cfg.repos) {
+    const full = qualifyRepo(repo, cfg.org);
+    try {
+      const [owner, name] = full.split('/');
+      const data = await graphql<{ repository?: { refs?: { nodes?: ({ name?: string } | null)[] | null } | null } | null }>(
+        BRANCH_QUERY, { owner, name, q: query }, resolveIdentity(cfg, full).token);
+      for (const n of data.repository?.refs?.nodes ?? []) if (n?.name) branches.push({ repo: full, name: n.name });
+    } catch (e) {
+      errors.push(`${full}: ${(e as Error).message}`);
+    }
+  }
+  return { branches, errors };
+}
+
 // Detail-fetch only PRs the queue needs (linked to a card, or the user's own
 // open card-less PRs), and only when the PR changed since the last refresh:
 // refresh.ts reuses the last-known enrichment when updatedAt is unchanged (#72).

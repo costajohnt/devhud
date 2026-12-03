@@ -5,7 +5,7 @@ const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 // key must be preceded by a non-alphanumeric/dash and followed by a
 // non-digit, so PROJ-1 doesn't match PROJ-12 and APP-12 doesn't match
 // WEBAPP-12-fix.
-function mentions(text: string | null | undefined, key: string): boolean {
+export function mentions(text: string | null | undefined, key: string): boolean {
   if (!text) return false;
   return new RegExp(`(?<![A-Za-z0-9-])${escapeRe(key)}(?![0-9])`, 'i').test(text);
 }

@@ -2,7 +2,7 @@ import { cardState } from './state.ts';
 import { linkPrsToCards, unlinked } from './link.ts';
 import { buildQueue } from './queue.ts';
 import { JIRA_ONLY_REASONS, PR_ACK_REASONS, REASONS, isReason } from './reasons.ts';
-import { CARD_STATE_RETENTION_DAYS, autoTransitionId, prAttention, applyAcks, classifyCard, markReachedTest, isTodo, isDone, isCanceled, isBlocked, isPreTest, isIgnoredAuthor, isBotLogin, sameStatus, githubNewComment, jiraNewComment, statusAttention, statusGroups, type ClassifyResult } from './classify.ts';
+import { CARD_STATE_RETENTION_DAYS, autoStartId, autoTransitionId, prAttention, applyAcks, classifyCard, markReachedTest, isTodo, isDone, isCanceled, isBlocked, isPreTest, isIgnoredAuthor, isBotLogin, sameStatus, githubNewComment, jiraNewComment, startAttention, statusAttention, statusGroups, type ClassifyResult } from './classify.ts';
 import { fetchJiraCards, fetchFiledCards, fetchStatusChanges, doneWatermark } from './jira.ts';
 import { fetchPrs, fetchReviewRequests, enrichPr, isThrottleMessage, resetGithubStats, formatGithubStats } from './github.ts';
 import type { Card, CardState, Pr, PrComment, PrRef, JiraComment, State, Config, Snapshot, Item, ActivityEntry, PrLogEntry, NewComment, FiledCard, FiledMeta, ReviewRequest, DoneCard, QueueEntry, AutoTransitionRecord, TrailEvent } from './types.ts';
@@ -263,19 +263,22 @@ function classifyCards({ cards, linked, state, config, degraded }: {
     // Canceled work is neither active nor complete — drop it from the board,
     // the Done page, and all counts.
     const pr = linked.get(card.key) ?? null;
+    const autoStart = config.autoTransitionStarted ? state.autoTransitioned?.[autoStartId(card.key)] : undefined;
     if (!isDone(card, statuses)) notDone.add(card.key);
     if (isCanceled(card, statuses)) continue;
     // Blocked and not-started (To Do, no PR) cards sit in their status group
-    // and raise only a status change by someone else: their PR and comments
+    // and raise only a status change by someone else (and a failed
+    // auto-start, #176): their PR and comments
     // raised nothing before #171 and still don't. Unlike To Do, a linked PR
     // does not make a Blocked card classified: Jira saying blocked is the
     // lifecycle statement.
     if (isBlocked(card, statuses) || (isTodo(card, statuses) && !pr)) {
       const cs = cardState(state, card.key);
-      const st = statusAttention(cs);
-      const { visible, acks } = applyAcks(st.attention, st.events, cs.acks, false);
+      const st = statusAttention(cs), start = startAttention(card, autoStart, statuses);
+      const events = { ...st.events, ...start.events };
+      const { visible, acks } = applyAcks([...st.attention, ...start.attention], events, cs.acks, false);
       cs.acks = acks;
-      items.push(toItem(card, pr, { attention: visible, events: Object.fromEntries(visible.map(r => [r, st.events[r]!])), flags: [], newComments: [] }));
+      items.push(toItem(card, pr, { attention: visible, events: Object.fromEntries(visible.map(r => [r, events[r]!])), flags: [], newComments: [] }));
       continue;
     }
     // lastSeenAt is stamped for every fetched card in pruneState.
@@ -319,7 +322,7 @@ function classifyCards({ cards, linked, state, config, degraded }: {
     const prDegraded = degraded === 'all'
       || (degraded !== null && (pr ? degraded.has(pr.repo) : degraded.size > 0));
     const autoTransition = pr && config.autoTransitionMerged ? state.autoTransitioned?.[autoTransitionId(card.key, pr)] : undefined;
-    const result = classifyCard({ card, pr, cs, statuses, username, usernames, ignoreAuthors, prDegraded, postedCommentIds: state.postedCommentIds ?? [], autoTransition });
+    const result = classifyCard({ card, pr, cs, statuses, username, usernames, ignoreAuthors, prDegraded, postedCommentIds: state.postedCommentIds ?? [], autoTransition, autoStart });
     if (prRef && pr?.state === 'open') {
       const acks = Object.entries(cs.acks ?? {}).filter(([r]) => PR_ACK_REASONS.includes(r));
       ownPrs[prRef] = { lastSeenPr: cs.lastSeenPr, acks: acks.length ? Object.fromEntries(acks) : null };

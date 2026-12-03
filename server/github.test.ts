@@ -1,5 +1,5 @@
 import { test, expect, vi, afterEach } from 'vitest';
-import { mapPr, newCiFailures, ciBaseVerdict, ciFromRollup, reviewStateFrom, decidingReview, fetchPrs, enrichPr, throttleWaitMs, isThrottleMessage, githubStats, resetGithubStats, resetGithubRateLimit, lastPageFromLink, resolveIdentity } from './github.ts';
+import { mapPr, newCiFailures, ciBaseVerdict, ciFromRollup, reviewStateFrom, decidingReview, fetchPrs, enrichPr, throttleWaitMs, isThrottleMessage, githubStats, resetGithubStats, resetGithubRateLimit, lastPageFromLink, resolveIdentity, fetchBranches } from './github.ts';
 import { classifyCard } from './classify.ts';
 import type { Pr, GithubConfig, Card, CardState } from './types.ts';
 
@@ -756,4 +756,29 @@ test('fetchPrs names failed repos in failedRepos instead of only in error text',
   const r = await fetchPrs({ token: 't', org: 'o', repos: ['good', 'bad'], username: 'me' });
   expect(r.failedRepos).toEqual(['o/bad']);
   expect(r.errors).toHaveLength(1);
+});
+
+test('fetchBranches: one refs query per repo with the per-repo token; a failing or unowned repo is an error, not a throw (#176)', async () => {
+  const fetchMock = vi.fn((_url: string | URL, init?: FetchInit) => {
+    const v = (JSON.parse(init?.body ?? '{}') as { variables: { owner: string; name: string; q: string } }).variables;
+    if (v.name === 'bad') return Promise.resolve({ ok: false, status: 500, text: () => Promise.resolve('boom') });
+    expect(v.q).toBe('PROJ');
+    expect(init?.headers.Authorization).toBe(v.name === 'r' ? 'Bearer t1' : 'Bearer t2');
+    return Promise.resolve({ ok: true, json: () => Promise.resolve({ data: { repository: { refs: { nodes: [{ name: `PROJ-1-${v.name}` }, null] } } } }) });
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  const cfg: GithubConfig = {
+    token: 't1', org: 'o', repos: ['o/r', 'o/s', 'o/bad', 'x/none'], username: 'a',
+    identities: [{ username: 'a', token: 't1', repos: ['o/r', 'o/bad'] }, { username: 'b', token: 't2', repos: ['o/s'] }],
+  };
+  resetGithubStats();
+  const { branches, errors } = await fetchBranches(cfg, 'PROJ');
+  expect(branches).toEqual([{ repo: 'o/r', name: 'PROJ-1-r' }, { repo: 'o/s', name: 'PROJ-1-s' }]);
+  expect(errors).toHaveLength(2);
+  expect(errors[0]).toMatch(/^o\/bad: GitHub 500/);
+  expect(errors[1]).toMatch(/^x\/none: no GitHub identity owns/);
+  // x/none never reached the network.
+  expect(githubStats()).toMatchObject({ requests: 3, byFamily: { graphql: 3 } });
+  const query = (JSON.parse((fetchMock.mock.calls[0]![1] as FetchInit).body ?? '{}') as { query: string }).query;
+  expect(query).toContain('refs(refPrefix: "refs/heads/", query: $q, first: 100');
 });

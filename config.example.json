@@ -32,6 +32,7 @@
   "demo": false,
   "writeEnabled": false,
   "autoTransitionMerged": false,
+  "autoTransitionStarted": false,
   "autoTransition": {
     "multiPrLabel": "multi-pr",
     "fixVersionByBaseBranch": {

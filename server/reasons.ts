@@ -29,6 +29,8 @@ export const REASONS = {
   status_changed: { priority: 5, stateful: true, source: 'jira' },
   // Auto-transition outcomes (#175) and the manual move it leaves when off.
   auto_transition_blocked: { priority: 6, stateful: true, source: 'both' },
+  // The auto-start move failing (#176): ledger and card status only.
+  auto_start_blocked: { priority: 6, stateful: true, source: 'jira' },
   merged_multi_pr: { priority: 6, stateful: true, source: 'both' },
   merged_not_in_test: { priority: 6, stateful: true, source: 'both' },
   auto_transitioned: { priority: 7, stateful: true, source: 'both' },

@@ -97,7 +97,7 @@ On success the action responds `{ "ok": true, "jiraStatus": string | null }`, wh
 
 ## POST /api/write
 
-The only endpoint that mutates Jira or GitHub (the one other write path is the opt-in `autoTransitionMerged` tick, see Config notes below). Off by default: gated by `writeEnabled` in `config.json` (see server/writeback.ts's `checkWriteGate`). Body is JSON, one of:
+The only endpoint that mutates Jira or GitHub (the other write paths are the opt-in `autoTransitionMerged` and `autoTransitionStarted` ticks, see Config notes below). Off by default: gated by `writeEnabled` in `config.json` (see server/writeback.ts's `checkWriteGate`). Body is JSON, one of:
 
 ```json
 { "type": "transition", "key": "PROJ-123", "status": "In Review" }
@@ -141,6 +141,12 @@ Keys in `config.json` that change what reaches Jira or GitHub, all re-read from 
   - After the transition it reads the status back (`fields` only, no changelog). Success is recorded as `{ ok: true, from, to, pr, wrote? }` (`auto_transitioned` while the card is In Test); any other read-back is `{ ok: false, error, from, to, pr }`, not retried. A failed read-back GET records `{ ok: false, readBackPending: true, from, pr }` (`at` is stamped before the POST), read once more with the changelog on the next tick and then settled: success if the board has seen the card In Test since, or the status or a changelog entry from 5 minutes before `at` onwards is In Test.
 
   Per-card failures are logged and the batch continues. It never comments and never writes to GitHub.
+- `autoTransitionStarted` (default `false`; anything but a boolean fails config load): opt-in move to In Progress when work starts (#176). After the same tick, `autoTransitionStartedCards()` moves a card to the first `jira.statuses.inProgress` name (default "In Progress"), with the same gates (`writeEnabled`, demo refused, `jira.projectKey` scope, fresh config read, batch skipped on degraded data) and the same direct transition call. `index.ts` runs both rules through `autoTransitionCards()`.
+  - Eligible: a card in a To Do-category status (`isTodo`: status category `new`, or `jira.statuses.todo` by name), not Blocked, Done or Canceled, assigned to the user, with no `state.autoTransitioned["KEY@start"]` entry.
+  - Started: the linked PR (`server/link.ts`) is open, draft or not; else a branch in a configured repo names the key (`mentions` in `server/link.ts`: case-insensitive, not preceded by a letter, digit or dash, not followed by a digit). Branches come from one GraphQL request per repo, `repository { refs(refPrefix: "refs/heads/", query: <jira.projectKey>, first: 100, orderBy: TAG_COMMIT_DATE DESC) }` (`fetchBranches` in `server/github.ts`), sent only when some eligible card has no open PR. A repo's failure (no identity, GitHub error) is logged and that repo is skipped this tick. Commits with no branch or PR naming the key are not a trigger.
+  - Live re-check (`GET /rest/api/3/issue/{key}` plus its changelog): a card no longer eligible, or whose changelog has an earlier move to an in-progress, review, In Test or Done status by name, is recorded `{ ok: false, skipped: true, error }` and never moved. A failed GET records nothing.
+  - Then the transition, read back exactly like the In Test rule against `inProgress`: `{ ok: true, from, to, pr | branch }`, `{ ok: false, error, from, to?, pr | branch }`, or `readBackPending`, settled next tick. `branch` is `"owner/repo:branch-name"`. Once per card, success or failure.
+  - Success is a trail event (`item.trail`, "devhud moved to In Progress"), never a Needs Attention entry. A failure raises `auto_start_blocked` [6] while the card stays where it left it (its read-back status, else a To Do status), shown only while the flag is on.
 
 ## Payload shape
 
@@ -229,7 +235,7 @@ Built by `server/queue.ts` from every board item's `attention` list: one entry p
   key: string, summary: string,
   reason: 'changes_requested' | 'qa_rejected' | 'ci_failing' | 'review_requested' | 'new_pr_comments'
         | 'new_jira_comments' | 'ready_to_merge' | 'status_changed' | 'auto_transition_blocked'
-        | 'merged_multi_pr' | 'merged_not_in_test' | 'auto_transitioned',
+        | 'auto_start_blocked' | 'merged_multi_pr' | 'merged_not_in_test' | 'auto_transitioned',
   priority: number,      // rank 1-7: 1 changes requested / QA rejected, 2 CI failing, 3 comments and review
                          // requests, 4 ready to merge, 5 status changed by someone else, 6 auto-transition
                          // decisions, 7 FYI
