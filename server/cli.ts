@@ -14,7 +14,7 @@ import { spawn } from 'node:child_process';
 import { join, dirname, extname } from 'node:path';
 import { CONFIG_PATH, STATE_PATH } from './paths.ts';
 import { fileURLToPath } from 'node:url';
-import { loadConfig, qualifyRepo } from './config.ts';
+import { loadConfig } from './config.ts';
 import { opSnapshot, opRefresh, opAction, opWrite } from './ops.ts';
 import { probeDevhud, readApiToken } from './transport.ts';
 import type { Config, Snapshot } from './types.ts';
@@ -31,8 +31,6 @@ Usage:
                                        PR-only entries take the PR ref and a reason:
                                        devhud ack owner/repo#12 review_requested
   devhud transition <KEY> <status...> [--json]  Transition a Jira card to a workflow status
-  devhud comment <KEY> <text...> [--json]       Comment on a Jira card
-  devhud pr-comment <repo#num> <text...> [--json]  Comment on a GitHub PR (bare repo names get github.org)
   devhud serve                         Run the dashboard server in the foreground
   devhud open                          Open the dashboard in your browser
   devhud --help                        Show this help
@@ -40,14 +38,13 @@ Usage:
 If a devhud server is already running on the configured port, commands
 go through its HTTP API; otherwise they operate directly on data/state.json.
 
-For transition/comment/pr-comment the text is taken verbatim from everything
-after the KEY/ref; put flags before the KEY, or use "--" before text that
-should be posted exactly as typed (a lone trailing --json is otherwise read
-as the flag).
+For transition the text is taken verbatim from everything after the KEY;
+put flags before the KEY, or use "--" before text that should be posted
+exactly as typed (a lone trailing --json is otherwise read as the flag).
 
-transition/comment/pr-comment are write-back: they mutate real Jira/GitHub
-data. Gated by writeEnabled in config.json (refuses otherwise) and always a
-no-op in demo mode. See the README's write-back section.
+transition is write-back: it mutates real Jira data. Gated by writeEnabled
+in config.json (refuses otherwise) and always a no-op in demo mode. See the
+README's write-back section.
 `;
 
 export function formatStatus(payload: Snapshot): string {
@@ -93,7 +90,7 @@ export function wantsHelp(args: string[]): boolean {
 }
 
 const CLI_OPTIONS = { json: { type: 'boolean', default: false }, help: { type: 'boolean', default: false } } as const;
-const FREE_TEXT_CMDS = new Set(['transition', 'comment', 'pr-comment']);
+const FREE_TEXT_CMDS = new Set(['transition']);
 
 // Splits argv into flags, the command and its arguments. Most commands get
 // strict parseArgs over the whole argv. The write commands whose last
@@ -249,29 +246,18 @@ export async function run(argv: string[], { config, statePath, configPath, probe
     return { code: 0, out, err };
   }
 
-  if (cmd === 'transition' || cmd === 'comment' || cmd === 'pr-comment') {
-    const type = cmd === 'transition' ? 'transition' : cmd === 'comment' ? 'comment' : 'pr_comment';
-    let key: string | undefined, repoRef: string | undefined, number: number | undefined, body: string | undefined, status: string | undefined;
+  if (cmd === 'transition') {
+    const type = 'transition';
+    let key: string | undefined, status: string | undefined;
 
-    if (cmd === 'pr-comment') {
-      const m = rest[0]?.match(/^(.+)#(\d+)$/);
-      body = rest.slice(1).join(' ');
-      if (!m || !body) {
-        return { code: 1, out: '', err: [err, 'usage: devhud pr-comment <repo#num> <text...>'].join('\n') };
-      }
-      repoRef = qualifyRepo(m[1]!, config.github.org);
-      number = Number(m[2]);
-    } else {
-      key = rest[0];
-      const rest2 = rest.slice(1).join(' ');
-      if (cmd === 'transition') status = rest2; else body = rest2;
-      if (!key || !rest2) {
-        const usage = cmd === 'transition' ? 'usage: devhud transition <KEY> <status...>' : 'usage: devhud comment <KEY> <text...>';
-        return { code: 1, out: '', err: [err, usage].join('\n') };
-      }
+    key = rest[0];
+    const rest2 = rest.slice(1).join(' ');
+    status = rest2;
+    if (!key || !rest2) {
+      return { code: 1, out: '', err: [err, 'usage: devhud transition <KEY> <status...>'].join('\n') };
     }
 
-    const result = await opWrite(ctx, { type, key, repo: repoRef, number, body, status });
+    const result = await opWrite(ctx, { type, key, status });
 
     if (values.json) {
       return { code: 'error' in result ? 1 : 0, out: JSON.stringify(result), err };

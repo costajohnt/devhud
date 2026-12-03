@@ -215,7 +215,7 @@ test('unknown /api/* path returns 404 JSON instead of falling through to the SPA
 
 test('POST /api/write is refused 403 when writeEnabled is false (the default)', async () => {
   const res = await fetch(`${base}/api/write`, { method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ type: 'comment', key: 'P-1', body: 'hi' }) });
+    body: JSON.stringify({ type: 'transition', key: 'P-1', status: 'Done' }) });
   expect(res.status).toBe(403);
   const d = await res.json();
   expect(d.error).toBe('write-back disabled; set writeEnabled: true in config.json');
@@ -234,7 +234,7 @@ test('POST /api/write body cannot smuggle a config/state override to bypass the 
   // "config" key shadow the server's real config object and flip its own
   // gate open. writeEnabled is false on this test server; it must stay 403.
   const res = await fetch(`${base}/api/write`, { method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ type: 'comment', key: 'P-1', body: 'hi', config: { writeEnabled: true, demo: false }, state: {} }) });
+    body: JSON.stringify({ type: 'transition', key: 'P-1', status: 'Done', config: { writeEnabled: true, demo: false }, state: {} }) });
   expect(res.status).toBe(403);
   expect((await res.json()).error).toBe('write-back disabled; set writeEnabled: true in config.json');
 });
@@ -788,15 +788,15 @@ test('a content-identical action broadcast is forced through suppression as a fu
 
 test('POST /api/write broadcasts the refreshed snapshot after a successful write', async () => {
   const { server: s2, base: b2 } = await startServer({ writeEnabled: true });
-  // Stub every outbound call performWrite makes (the Jira comment POST and
+  // Stub every outbound call performWrite makes (the Jira transition GET/POST and
   // the post-write refresh's Jira/GitHub reads) with benign empty JSON.
   const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-    { ok: true, status: 200, headers: { get: () => null }, json: async () => ({}) } as unknown as Response,
+    { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ transitions: [{ id: '1', to: { name: 'Done' } }] }) } as unknown as Response,
   );
   try {
     const events = await openEvents(b2);
     const seeded = await events.next(); // connect replay
-    const res = await postJson(b2, '/api/write', { type: 'comment', key: 'PROJ-1', body: 'hi' });
+    const res = await postJson(b2, '/api/write', { type: 'transition', key: 'PROJ-1', status: 'Done' });
     expect(res.status).toBe(200);
     const snap = await events.next(); // the write path's forced broadcast
     expect(snap.updatedAt).not.toBe(seeded.updatedAt); // post-write refresh rebuilt it
@@ -952,24 +952,25 @@ test('POST /api/write: a write that succeeded but could not be saved answers 200
   vi.stubGlobal('fetch', (url: string | URL, init?: RequestInit) => {
     const u = String(url);
     if (u.startsWith(started.base)) return realFetch(url, init);
-    if (u.includes('/rest/api/3/issue/PROJ-1/comment')) {
-      posted.push(u);
-      return Promise.resolve(new Response(JSON.stringify({ id: 'c1' }), { status: 201, headers: { 'content-type': 'application/json' } }));
-    }
-    return Promise.resolve(new Response('{}', { status: 500 }));
+    posted.push(u);
+    // GET /transitions returns the list; everything else (POST transition, refresh) returns ok empty JSON.
+    const body = u.includes('/transitions') && !(init as RequestInit | undefined)?.method?.toUpperCase().match(/^POST/)
+      ? JSON.stringify({ transitions: [{ id: '1', to: { name: 'Done' } }] })
+      : '{}';
+    return Promise.resolve(new Response(body, { status: 200, headers: { 'content-type': 'application/json' } }));
   });
   const stateDir = dirname(started.statePath);
   chmodSync(stateDir, 0o500); // saveState's temp file can't be created
   try {
     const r = await realFetch(`${started.base}/api/write`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ type: 'comment', key: 'PROJ-1', body: 'hi' }),
+      body: JSON.stringify({ type: 'transition', key: 'PROJ-1', status: 'Done' }),
     });
     expect(r.status).toBe(200);
     const j = await r.json() as { ok?: boolean; saveBlockedError?: string };
     expect(j.ok).toBe(true);
     expect(j.saveBlockedError).toBeTruthy();
-    expect(posted).toHaveLength(1);
+    expect(posted.some(u => u.includes('/transitions'))).toBe(true); // at least the transitions URL was called
   } finally {
     chmodSync(stateDir, 0o700);
     vi.unstubAllGlobals();

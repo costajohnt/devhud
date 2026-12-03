@@ -119,14 +119,13 @@ export async function opAction(ctx: OpCtx, { type, key, reason }: {
   return { ok: true, jiraStatus: r.jiraStatus };
 }
 
-// Write-back (transition/comment/pr_comment): the write call itself is a
-// network call to Jira/GitHub with no local state — but performWrite's
-// post-write refresh does write state.json (the same operation opAction/
-// opRefresh guard), so the direct branch needs the same split-brain guard.
-// Gate refusal (writeEnabled false, or demo mode) is handled entirely
-// inside performWrite.
+// Write-back (transition): the write call itself is a network call to Jira
+// with no local state — but performWrite's post-write refresh does write
+// state.json (the same operation opAction/opRefresh guard), so the direct
+// branch needs the same split-brain guard. Gate refusal (writeEnabled false,
+// or demo mode) is handled entirely inside performWrite.
 export async function opWrite(ctx: OpCtx, writeArgs: {
-  type: string; key?: string; repo?: string; number?: number; body?: string; status?: string;
+  type: string; key?: string; status?: string;
   // 'mcp' for writes an MCP tool asked for: gated by mcpWriteEnabled too.
   source?: 'mcp';
 }): Promise<WriteResult> {

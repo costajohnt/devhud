@@ -31,7 +31,7 @@ test('opWrite direct mode: successful external write + blocked save returns ok w
     github: { org: 'o', repos: ['r'], username: 'u', token: '' },
   } as Config;
 
-  // The Jira comment POST "succeeds" — and as a side effect a server starts
+  // The Jira transition POST "succeeds" — and as a side effect a server starts
   // (its pid file appears) in exactly the TOCTOU window between opWrite's
   // early split-brain guard and the final saveStateGuarded.
   let externalWriteHappened = false;
@@ -40,12 +40,12 @@ test('opWrite direct mode: successful external write + blocked save returns ok w
       externalWriteHappened = true;
       writePidFile(join(dirname(statePath), 'server.pid'), 1);
     }
-    return Promise.resolve({ ok: true, status: 200, headers: { get: () => null }, json: async () => ({}) });
+    return Promise.resolve({ ok: true, status: 200, headers: { get: () => null }, json: async () => ({ transitions: [{ id: '1', to: { name: 'Done' } }] }) });
   }));
 
   const result = await opWrite(
     { config, statePath, configPath, viaServer: false },
-    { type: 'comment', key: 'PROJ-1', body: 'hi' },
+    { type: 'transition', key: 'PROJ-1', status: 'Done' },
   );
 
   expect(externalWriteHappened).toBe(true);
@@ -83,7 +83,7 @@ test('opAction via server forwards the action type instead of falling back to ac
 // Audit 2026-10-30 M1: a listener on config.port is not devhud unless a live
 // pid file next to the state file claims it. Without that rule, a port
 // squatter (another local user, devhud down) answered the probe, received
-// the token and every write, and the CLI printed "comment ok".
+// the token and every write, and the CLI printed "transition ok".
 // A listener answering 200 to everything (including /api/probe with a made-up
 // proof) on config.port, without knowing the token.
 async function squat() {
@@ -108,7 +108,7 @@ async function squat() {
   const expectIgnored = async () => {
     const snap = await opSnapshot({ config, statePath });
     expect(snap).toHaveProperty('doneTotal', 4);
-    const written = await opWrite({ config, statePath, configPath: join(dir, 'missing.json') }, { type: 'comment', key: 'PROJ-1', body: 'hi' });
+    const written = await opWrite({ config, statePath, configPath: join(dir, 'missing.json') }, { type: 'transition', key: 'PROJ-1', status: 'Done' });
     expect(written).toHaveProperty('error'); // direct mode: config read fails closed, nothing was posted anywhere
     expect(hits.filter(h => !h.startsWith('GET /api/probe '))).toEqual([]);
     expect(hits.some(h => h.includes('stale-token'))).toBe(false);
