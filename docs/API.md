@@ -79,7 +79,7 @@ With an optional `reason` (one of the reasons below), the ack dismisses just tha
 
 `reason: "review_requested"` takes a PR ref instead of a Jira key (`{ "type": "ack", "key": "acme/api#12", "reason": "review_requested" }`, `400` if it is not `owner/repo#n`). It records `state.prs[key].dismissedAt` = the PR's `updatedAt`, and the request stays out of Needs Attention until the PR's `updatedAt` moves past that (a push, comment or re-request). Dismissals are pruned to the PRs still requesting review on each clean fetch.
 
-Every action rebuilds `needsAttention` (and `queue`) from the edited snapshot before it is saved and broadcast.
+Every action rebuilds `needsAttention` from the edited snapshot before it is saved and broadcast.
 
 ### Required fields
 
@@ -148,8 +148,7 @@ The full snapshot returned by `/api/refresh` and (once populated) `/api/data`:
   dataAsOf?: string | null,        // when its data was read; the ack horizon (see type: "ack")
   errors: { jira: string | null, github: string | null },
   groups: { status: string, items: Item[] }[],  // one per Jira status, in jira.statusOrder order (see below)
-  needsAttention: QueueEntry[],     // the ranked Needs Attention list, see below
-  queue: QueueEntry[],              // DEPRECATED (#172): the same array, kept for one release; read needsAttention
+  needsAttention: QueueEntry[],     // the ranked Needs Attention list, see below (its pre-#172 alias `queue` was removed in 0.3.0)
   reviewRequests: ReviewRequest[],  // open PRs in your repos requesting your review (incl. dismissed ones)
   unlinkedPrs: UnlinkedPr[],
   doneCards: DoneCard[],           // lifetime ledger of cards Jira has marked Done, newest first — drives the /done page
@@ -348,7 +347,7 @@ The server binds `127.0.0.1:<port>` (loopback only, not reachable from other hos
 
 ## CLI
 
-`server/cli.ts` exposes `init`/`attention`/`status`/`refresh`/`ack`/`transition`/`serve`/`open` over this same API surface without a browser. Its core design is dual transport: if `data/server.pid` names a live process and this port, it probes `GET /api/probe` on `127.0.0.1:<port>` with a ~500ms timeout and checks the proof against `data/api-token`; if that succeeds it drives every command through the HTTP endpoints documented above (so a running server's live in-memory state is the one read/mutated); if nothing answers, it operates directly on `data/state.json` via the same `loadState`/`saveState`/`refresh`/`applyAction` modules the server itself uses, so behavior is identical either way. That branch is chosen once per command in `server/ops.ts`, which both the CLI and the MCP server consume, and `ack` semantics in particular come from a single shared `applyAction` function (`server/actions.ts`) that both the HTTP handler and the CLI call, so the two transports can never drift. Which transport was used is always printed to stderr in human-readable mode. `devhud todo` is a deprecated alias of `devhud attention` (it prints a one-line note on stderr), as the `todo_list` MCP tool is of `needs_attention`. See the README's CLI section for usage examples.
+`server/cli.ts` exposes `init`/`attention`/`status`/`refresh`/`ack`/`transition`/`serve`/`open` over this same API surface without a browser. Its core design is dual transport: if `data/server.pid` names a live process and this port, it probes `GET /api/probe` on `127.0.0.1:<port>` with a ~500ms timeout and checks the proof against `data/api-token`; if that succeeds it drives every command through the HTTP endpoints documented above (so a running server's live in-memory state is the one read/mutated); if nothing answers, it operates directly on `data/state.json` via the same `loadState`/`saveState`/`refresh`/`applyAction` modules the server itself uses, so behavior is identical either way. That branch is chosen once per command in `server/ops.ts`, which both the CLI and the MCP server consume, and `ack` semantics in particular come from a single shared `applyAction` function (`server/actions.ts`) that both the HTTP handler and the CLI call, so the two transports can never drift. Which transport was used is always printed to stderr in human-readable mode. The deprecated `devhud todo` command and `todo_list` MCP tool (pre-#172 names of `devhud attention` and `needs_attention`) were removed in 0.3.0. See the README's CLI section for usage examples.
 
 ## Demo mode
 

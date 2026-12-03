@@ -38,7 +38,7 @@ function tempConfigFile(overrides: { demo?: boolean; writeEnabled?: boolean }): 
 function seedSnapshot(statePath: string) {
   const state = emptyState();
   const snapshot: Snapshot = {
-    updatedAt: '2026-07-01T00:00:00Z', errors: { jira: null, github: null }, needsAttention: [], queue: [], reviewRequests: [],
+    updatedAt: '2026-07-01T00:00:00Z', errors: { jira: null, github: null }, needsAttention: [], reviewRequests: [],
     groups: [{
       status: 'In Progress',
       items: [{

@@ -24,7 +24,7 @@ const FREE_PORT = await (async () => {
   return port;
 })();
 
-test('devhud-mcp lists its tools and routes needs_attention / todo_list / ack_card (with reason) to the state file', async () => {
+test('devhud-mcp lists its tools and routes needs_attention / ack_card (with reason) to the state file', async () => {
   const home = mkdtempSync(join(tmpdir(), 'jd-mcp-stdio-'));
   writeFileSync(join(home, 'config.json'), JSON.stringify({
     jira: { projectKey: 'DEMO', accountId: 'me' }, github: { org: 'acme', username: 'me', repos: [] }, demo: true, port: FREE_PORT,
@@ -54,8 +54,9 @@ test('devhud-mcp lists its tools and routes needs_attention / todo_list / ack_ca
   }));
   try {
     const { tools } = await client.listTools();
-    expect(tools.map(t => t.name)).toEqual(expect.arrayContaining(['needs_attention', 'todo_list', 'ack_card']));
-    for (const gone of ['move_card', 'unpin_card']) expect(tools.map(t => t.name)).not.toContain(gone);
+    expect(tools.map(t => t.name)).toEqual(expect.arrayContaining(['needs_attention', 'ack_card']));
+    // todo_list was the pre-#172 alias of needs_attention, removed in 0.3.0.
+    for (const gone of ['move_card', 'unpin_card', 'todo_list']) expect(tools.map(t => t.name)).not.toContain(gone);
     expect(Object.keys(tools.find(t => t.name === 'ack_card')!.inputSchema.properties ?? {}).sort()).toEqual(['key', 'reason']);
 
     const textOf = (r: Awaited<ReturnType<typeof client.callTool>>) => (r.content as { type: string; text: string }[])[0]!.text;
@@ -63,10 +64,9 @@ test('devhud-mcp lists its tools and routes needs_attention / todo_list / ack_ca
     expect(attention.isError).toBeFalsy();
     const list = (JSON.parse(textOf(attention)) as { needsAttention: QueueEntry[] }).needsAttention;
     expect(list.map(e => e.reason).sort()).toEqual(['new_jira_comments', 'new_pr_comments']);
-    // The deprecated alias returns the same list under its old key.
-    const todo = await client.callTool({ name: 'todo_list', arguments: {} });
-    expect(todo.isError).toBeFalsy();
-    expect((JSON.parse(textOf(todo)) as { queue: QueueEntry[] }).queue).toEqual(list);
+    expect(JSON.parse(textOf(attention))).not.toHaveProperty('queue');
+    const board = await client.callTool({ name: 'board_status', arguments: {} });
+    expect(JSON.parse(textOf(board))).not.toHaveProperty('queue');
 
     const ack = await client.callTool({ name: 'ack_card', arguments: { key: 'P-1', reason: 'new_pr_comments' } });
     expect(ack.isError).toBeFalsy();
