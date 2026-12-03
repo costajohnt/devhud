@@ -147,9 +147,9 @@ export async function opWrite(ctx: OpCtx, writeArgs: {
   const state = loadState(ctx.statePath);
   const result = await performWrite({ state, ...writeArgs, configPath: ctx.configPath });
   if ('ok' in result && !('demo' in result)) {
-    // The external Jira/GitHub write already succeeded by this point — a
+    // The Jira write already succeeded by this point: a
     // blocked local save must not read as the whole call having failed
-    // (nothing needs retrying upstream, and retrying could double-post);
+    // (nothing needs retrying upstream, and retrying would write again);
     // it's a warning field on an otherwise-successful result, same
     // treatment as refreshError.
     try {

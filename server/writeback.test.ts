@@ -134,6 +134,19 @@ test('performWrite rejects an unknown type before touching the gate', async () =
   expect(result).toEqual({ error: 'unknown write type "delete"', status: 400 });
 });
 
+// #177 removed comment write-back. Even with every gate open, the old types
+// must be rejected outright, never reaching Jira or GitHub.
+test('performWrite rejects the removed comment and pr_comment types with every gate open (#177)', async () => {
+  const fetchSpy = vi.fn();
+  vi.stubGlobal('fetch', fetchSpy);
+  const loadConfigFn = stubLoadConfig({ ...scopedConfig, writeEnabled: true, mcpWriteEnabled: true, demo: false });
+  for (const type of ['comment', 'pr_comment']) {
+    const result = await performWrite({ state: emptyState(), type, key: 'PROJ-1', status: 'hi', loadConfigFn, source: 'mcp' });
+    expect(result).toEqual({ error: `unknown write type "${type}"`, status: 400 });
+  }
+  expect(fetchSpy).not.toHaveBeenCalled();
+});
+
 test('performWrite rejects non-string key/status before any upstream call (L3)', async () => {
   const state = emptyState();
   const fetchSpy = vi.spyOn(global, 'fetch');

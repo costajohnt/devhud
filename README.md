@@ -44,7 +44,7 @@ Charts and the Recent Activity feed round out the board with PR lifecycle trends
 - **Demo mode**: canned data through the real pipeline, no credentials or network calls required.
 - **Celebration**: confetti and a toast the first time one of your cards is observed reaching Done in Jira (a merged PR only means the code is ready for QA, so it is not celebrated).
 - **Attention notifications** (opt-in): toggle the 🔕 bell in the header to get a desktop notification for each new Needs Attention entry. Only fires while the tab is hidden — a board you're looking at already shows the card — and never replays what was already there when the page loaded. Off until you turn it on, and the browser's permission prompt appears on that click rather than at page load.
-- **Write-back** (opt-in, off by default): transition a Jira card, comment on a card, or comment on a PR via the CLI or MCP tools, and optionally move cards whose PR merged to In Test automatically (`autoTransitionMerged`). See the Write-back section below.
+- **Write-back** (opt-in, off by default): transition a Jira card via the CLI or MCP tool, and optionally move cards whose PR merged to In Test automatically (`autoTransitionMerged`). See the Write-back section below.
 
 ## Demo mode
 
@@ -194,14 +194,11 @@ node server/cli.ts ack acme/api#7 new_pr_comments    # same for a PR with no car
 node server/cli.ts serve                 # run the server in the foreground
 node server/cli.ts open                  # open the dashboard in your browser
 
-# Write-back (mutates real Jira/GitHub — see the Write-back section below)
+# Write-back (mutates real Jira; see the Write-back section below)
 node server/cli.ts transition PROJ-123 "In Review"
-node server/cli.ts comment PROJ-123 "picking this back up today"
-node server/cli.ts pr-comment acme/webapp#482 "looks good, one nit inline"
-node server/cli.ts pr-comment webapp#482 "bare repo names use github.org from config.json"
 ```
 
-For `transition`/`comment`/`pr-comment`, everything after the key or PR ref is taken verbatim as the text (so `--json` or `-x` inside a comment is kept). Put flags before the key; a single trailing `--json` is still read as the flag, and `--` before the text disables that.
+For `transition`, everything after the key is taken verbatim as the status name. Put flags before the key; a single trailing `--json` is still read as the flag, and `--` before the status disables that.
 
 Also runnable as `npm run cli -- status`, or (once linked/installed) as the
 `devhud` bin.
@@ -242,17 +239,17 @@ Tools exposed:
 - `refresh`: fetch fresh Jira/GitHub data and return a summary (per-status card counts, errors, newly Done cards).
 - `ack_card`: acknowledge a card's attention flags, or with `reason` dismiss one Needs Attention entry (PR-only entries take the PR ref, `owner/repo#n`).
 - `card_comments`: one card's comment history and unseen comments.
-- `transition_card`, `comment_card`, `comment_pr`: write-back tools — see the Write-back section below. Their descriptions instruct Claude to draft the content, show it to you, and only call the tool after you approve it in conversation.
+- `transition_card`: the write-back tool, see the Write-back section below. Its description instructs Claude to tell you the target status and only call the tool after you approve it in conversation.
 
 ## Write-back
 
-devhud can optionally *write* to Jira and GitHub — transition a card's status, comment on a card, comment on a PR — instead of only reading. This is off by default and stays off until you explicitly turn it on:
+devhud can optionally *write* to Jira, transitioning a card's status, instead of only reading. It never posts comments to Jira or GitHub. This is off by default and stays off until you explicitly turn it on:
 
 - Set `"writeEnabled": true` in `config.json`. The default (`false`, matching `config.example.json`) makes every write path refuse with a clear error: `write-back disabled; set writeEnabled: true in config.json`.
-- MCP write tools (`transition_card`, `comment_card`, `comment_pr`) additionally need `"mcpWriteEnabled": true`, so enabling `writeEnabled` for the CLI doesn't also expose writes through MCP tool calls, where an agent reads third-party Jira and GitHub text that could try to steer it. This gates the MCP tools only: an agent that can run shell commands can still run the CLI write commands.
-- The gate is re-checked from disk on **every single write** (not just at process startup) — `performWrite()` reloads `config.json` fresh before deciding whether to allow the call. Flip `writeEnabled` to `false` in `config.json` and the very next `transition`/`comment`/`pr-comment` refuses, with no server/CLI/MCP restart required. This fails **closed**: if that fresh read throws for any reason (the file was deleted, permissions changed, it's transiently unreadable mid-edit), the write is refused rather than falling back to whatever config the caller already had in memory — a long-running process can't keep writing just because its in-memory config happened to say `writeEnabled: true` before `config.json` became unreadable.
+- The MCP write tool (`transition_card`) additionally needs `"mcpWriteEnabled": true`, so enabling `writeEnabled` for the CLI doesn't also expose writes through MCP tool calls, where an agent reads third-party Jira and GitHub text that could try to steer it. This gates the MCP tool only: an agent that can run shell commands can still run the CLI `transition` command.
+- The gate is re-checked from disk on **every single write** (not just at process startup): `performWrite()` reloads `config.json` fresh before deciding whether to allow the call. Flip `writeEnabled` to `false` in `config.json` and the very next `transition` refuses, with no server/CLI/MCP restart required. This fails **closed**: if that fresh read throws for any reason (the file was deleted, permissions changed, it's transiently unreadable mid-edit), the write is refused rather than falling back to whatever config the caller already had in memory, so a long-running process can't keep writing just because its in-memory config happened to say `writeEnabled: true` before `config.json` became unreadable.
 - Demo mode **always** refuses writes, regardless of `writeEnabled` — there's nothing real for canned demo data to write to. That refusal is a "stub success" (not an error), so scripting against the CLI/MCP doesn't need special-case error handling for demo mode.
-- The dashboard web UI itself stays entirely read-only — there is no write-back UI in the SPA. Comments are only ever posted by an explicit CLI command (`comment`/`pr-comment`) or an explicit MCP tool call, and manual transitions the same way (`transition`/`transition_card`). Those require you (or, for MCP, a Claude session you're actively steering) to trigger them on purpose.
+- The dashboard web UI itself stays entirely read-only: there is no write-back UI in the SPA. Manual transitions only ever happen through an explicit CLI command (`transition`) or an explicit MCP tool call (`transition_card`). Those require you (or, for MCP, a Claude session you're actively steering) to trigger them on purpose.
 - **The one automatic write is opt-in:** `"autoTransitionMerged": true` (default `false`). With it on, the server's scheduled refresh loop moves cards flagged `merged_not_in_test` (linked PR merged, card not yet In Test or Done) to the configured In Test status (`jira.statuses.inTest`). It never comments and never writes to GitHub. It writes nothing unless `writeEnabled` is also `true`. It re-reads `config.json` every tick with the same fail-closed rule as every other write, refuses in demo mode, stays inside `jira.projectKey`, and skips cards whose `merged_not_in_test` flag you have acked. It is also guarded against moving cards it should not:
   - It skips the whole batch when that refresh's Jira or GitHub data is degraded (`errors.jira`/`errors.github` set, so the board is showing last-known data).
   - It only moves cards out of a review or in-progress status. A To Do card, or one already past In Test (e.g. "Ready for Release"), is left alone. The in-progress status is "In Progress" by default; set `jira.statuses.inProgress` if your project renamed it, or those cards are never flagged or moved.
@@ -265,7 +262,7 @@ devhud can optionally *write* to Jira and GitHub — transition a card's status,
   - After the move it reads the status back, and only counts it as done when Jira reports In Test (if the read itself fails, it reads once more next tick, and counts the move if the card has since been seen In Test or its changelog shows it entering In Test). A successful move shows "Moved KEY to In Test after repo#n merged" in Needs Attention during the card's first stay In Test, for a week at most; ack it to dismiss. A failed transition or a different read-back status (say a workflow post-function moved it to Ready for Release) shows as "needs a decision" until the card is seen In Test, and is not retried. With `autoTransitionMerged` off none of these items show.
 
   Leave it off and nothing in devhud writes to Jira or GitHub on a timer.
-- All three write paths (the CLI, the MCP tools, and `POST /api/write` itself) funnel through the same `performWrite()` function (`server/writeback.ts`), so the gate and the "refresh the board after a successful write" behavior can't drift between them. See [docs/API.md](docs/API.md#post-apiwrite) for the endpoint and gate semantics in full.
+- All three write paths (the CLI, the MCP tool, and `POST /api/write` itself) funnel through the same `performWrite()` function (`server/writeback.ts`), so the gate and the "refresh the board after a successful write" behavior can't drift between them. See [docs/API.md](docs/API.md#post-apiwrite) for the endpoint and gate semantics in full.
 
 ## API
 
@@ -279,9 +276,9 @@ What this protects against: other OS users on the machine, and processes or cont
 - `GET /api/events` is a Server-Sent Events stream: the current snapshot on connect, then a new one after every refresh, action and successful write.
 - `POST /api/refresh` fetches fresh Jira/GitHub data (or demo data) and rebuilds the snapshot.
 - `POST /api/action` acknowledges a card, or one Needs Attention entry on it.
-- `POST /api/write` (gated, off by default) transitions a card, comments on a card, or comments on a PR.
+- `POST /api/write` (gated, off by default) only transitions a card.
 
-Acknowledgements are stored locally in `data/state.json`. Jira and GitHub are read-only unless you've explicitly enabled write-back.
+Acknowledgements are stored locally in `data/state.json`. GitHub is always read-only; Jira is read-only unless you've explicitly enabled write-back.
 
 ## Status groups
 

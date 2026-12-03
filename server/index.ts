@@ -385,8 +385,8 @@ export function createServer({ config, statePath, webDist, configPath, refreshFn
         };
         const result = await performWrite({ state, type: type ?? '', key, status, configPath, source: source === 'mcp' ? 'mcp' : undefined });
         if ('error' in result) return send(result.status ?? 400, { error: result.error });
-        // The write already happened in Jira/GitHub: a failed local save must
-        // not turn into a 500 that invites a retry (and a double post). Same
+        // The write already happened in Jira: a failed local save must
+        // not turn into a 500 that invites a retry (and a second write). Same
         // treatment as direct mode in ops.ts.
         let saveBlockedError: string | undefined;
         if (!('demo' in result && result.demo)) {

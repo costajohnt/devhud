@@ -940,21 +940,22 @@ test('readBody caps on bytes, not UTF-16 units', async () => {
   expect(await q).toEqual({ s: '\u20ac'.repeat(1000) });
 });
 
-// Audit 2026-10-29: a successful Jira/GitHub write whose local save then
-// failed returned a generic 500, inviting a retry that double-posts. It now
+// Audit 2026-10-29: a successful Jira write whose local save then
+// failed returned a generic 500, inviting a retry that writes twice. It now
 // answers 200 with the save error, as direct mode (ops.ts) already did.
 test('POST /api/write: a write that succeeded but could not be saved answers 200 with saveBlockedError', async () => {
   await new Promise<void>((resolve, reject) => server.close(e => e ? reject(e) : resolve()));
   const started = await startServer({ writeEnabled: true });
   server = started.server;
   const realFetch = globalThis.fetch;
-  const posted: string[] = [];
+  const calls: { method: string; url: string }[] = [];
   vi.stubGlobal('fetch', (url: string | URL, init?: RequestInit) => {
     const u = String(url);
     if (u.startsWith(started.base)) return realFetch(url, init);
-    posted.push(u);
+    const method = (init?.method ?? 'GET').toUpperCase();
+    calls.push({ method, url: u });
     // GET /transitions returns the list; everything else (POST transition, refresh) returns ok empty JSON.
-    const body = u.includes('/transitions') && !(init as RequestInit | undefined)?.method?.toUpperCase().match(/^POST/)
+    const body = u.includes('/transitions') && method === 'GET'
       ? JSON.stringify({ transitions: [{ id: '1', to: { name: 'Done' } }] })
       : '{}';
     return Promise.resolve(new Response(body, { status: 200, headers: { 'content-type': 'application/json' } }));
@@ -970,7 +971,8 @@ test('POST /api/write: a write that succeeded but could not be saved answers 200
     const j = await r.json() as { ok?: boolean; saveBlockedError?: string };
     expect(j.ok).toBe(true);
     expect(j.saveBlockedError).toBeTruthy();
-    expect(posted.some(u => u.includes('/transitions'))).toBe(true); // at least the transitions URL was called
+    // Exactly one transition POST: the save failure must not trigger a retry.
+    expect(calls.filter(c => c.method === 'POST' && c.url.includes('/transitions'))).toHaveLength(1);
   } finally {
     chmodSync(stateDir, 0o700);
     vi.unstubAllGlobals();

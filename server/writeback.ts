@@ -37,9 +37,9 @@ function adfParagraph(paragraphText: string) {
 /**
  * Minimal ADF (Atlassian Document Format) doc from plain text: blank lines
  * (\n\n or more) become paragraph breaks, single \n becomes a hardBreak
- * within a paragraph. No formatting beyond that — this exists to make a
- * multi-line comment/description readable in Jira's UI, not to support
- * markdown or rich text.
+ * within a paragraph. No formatting beyond that: this exists to make the
+ * auto-transition QA block (appendToAdf) readable in Jira's UI, not to
+ * support markdown or rich text.
  */
 export function buildAdfDoc(text: string) {
   // Normalize Windows (\r\n) and old-Mac (\r) line endings to \n before
@@ -187,8 +187,8 @@ export async function performWrite({
   if (!WRITE_TYPES.includes(type)) {
     return { error: `unknown write type "${type}"`, status: 400 };
   }
-  // HTTP and MCP callers can send any JSON shape; the Jira/GitHub calls
-  // below assume strings (audit L3).
+  // HTTP and MCP callers can send any JSON shape; the Jira calls below
+  // assume strings (audit L3).
   if ([key, status].some(v => v !== undefined && typeof v !== 'string')) {
     return { error: 'key and status must be strings', status: 400 };
   }

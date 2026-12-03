@@ -83,7 +83,7 @@ export function formatQueue(payload: Snapshot): string {
 
 // Help is answered before a config is loaded (so it works on a fresh
 // install), but only in flag position: parseCli leaves the free text of
-// comment/transition alone, so "--help" in a comment body is still posted.
+// transition alone, so "--help" in a status name is kept as text.
 export function wantsHelp(args: string[]): boolean {
   if (!args.length) return true;
   try { const p = parseCli(args); return p.values.help || !p.cmd; } catch { return false; }
@@ -93,15 +93,15 @@ const CLI_OPTIONS = { json: { type: 'boolean', default: false }, help: { type: '
 const FREE_TEXT_CMDS = new Set(['transition']);
 
 // Splits argv into flags, the command and its arguments. Most commands get
-// strict parseArgs over the whole argv. The write commands whose last
-// argument is free text (comment bodies, status names) do not: their text is
-// the raw argv after the KEY/ref, so a comment containing "--json" or "-x" is
-// posted verbatim instead of being stripped or rejected as an unknown option.
-// For those commands, flags go before the KEY (`devhud --json comment
-// KEY text` or `comment --json KEY text`); a single trailing `--json` is
-// still read as the flag (the documented form) unless the text is preceded
-// by `--`, after which nothing is interpreted. Returned `rest` for them is
-// [KEY, text] with the text already joined.
+// strict parseArgs over the whole argv. transition, whose last argument is
+// free text (a status name), does not: its text is the raw argv after the
+// KEY, so text containing "--json" or "-x" is kept verbatim instead of being
+// stripped or rejected as an unknown option. Flags go before the KEY
+// (`devhud --json transition KEY status` or `transition --json KEY
+// status`); a single trailing `--json` is still read as the flag (the
+// documented form) unless the text is preceded by `--`, after which nothing
+// is interpreted. Returned `rest` for it is [KEY, text] with the text
+// already joined.
 export function parseCli(argv: string[]): { values: { json: boolean; help: boolean }; cmd: string | undefined; rest: string[] } {
   const cmdIdx = argv.findIndex(a => !a.startsWith('-'));
   const cmd = cmdIdx >= 0 ? argv[cmdIdx] : undefined;
