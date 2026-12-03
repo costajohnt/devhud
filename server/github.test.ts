@@ -1,5 +1,5 @@
 import { test, expect, vi, afterEach } from 'vitest';
-import { mapPr, newCiFailures, ciBaseVerdict, ciFromRollup, reviewStateFrom, decidingReview, fetchPrs, enrichPr, throttleWaitMs, isThrottleMessage, githubStats, resetGithubStats, resetGithubRateLimit, lastPageFromLink, resolveIdentity, fetchBranches } from './github.ts';
+import { mapPr, newCiFailures, ciBaseVerdict, ciFromRollup, reviewStateFrom, decidingReview, fetchPrs, enrichPr, throttleWaitMs, isThrottleMessage, githubStats, resetGithubStats, resetGithubRateLimit, lastPageFromLink, resolveIdentity, fetchBranches, BRANCH_PAGES } from './github.ts';
 import { classifyCard } from './classify.ts';
 import type { Pr, GithubConfig, Card, CardState } from './types.ts';
 
@@ -773,12 +773,45 @@ test('fetchBranches: one refs query per repo with the per-repo token; a failing 
   };
   resetGithubStats();
   const { branches, errors } = await fetchBranches(cfg, 'PROJ');
-  expect(branches).toEqual([{ repo: 'o/r', name: 'PROJ-1-r' }, { repo: 'o/s', name: 'PROJ-1-s' }]);
+  expect(branches).toEqual([{ repo: 'o/r', name: 'PROJ-1-r', committedAt: null }, { repo: 'o/s', name: 'PROJ-1-s', committedAt: null }]);
   expect(errors).toHaveLength(2);
   expect(errors[0]).toMatch(/^o\/bad: GitHub 500/);
   expect(errors[1]).toMatch(/^x\/none: no GitHub identity owns/);
   // x/none never reached the network.
   expect(githubStats()).toMatchObject({ requests: 3, byFamily: { graphql: 3 } });
   const query = (JSON.parse((fetchMock.mock.calls[0]![1] as FetchInit).body ?? '{}') as { query: string }).query;
-  expect(query).toContain('refs(refPrefix: "refs/heads/", query: $q, first: 100');
+  expect(query).toContain('refs(refPrefix: "refs/heads/", query: $q, first: 100, after: $after, orderBy: { field: ALPHABETICAL, direction: ASC })');
+});
+
+test('fetchBranches pages by cursor, carries each head commit date, and stops at BRANCH_PAGES pages with one warning per repo (#176 review)', async () => {
+  const afters: (string | null)[] = [];
+  const fetchMock = vi.fn((_url: string | URL, init?: FetchInit) => {
+    const v = (JSON.parse(init?.body ?? '{}') as { variables: { name: string; after: string | null } }).variables;
+    afters.push(v.after);
+    const page = v.after ? Number(v.after) : 0;
+    // o/small: two pages. o/big: never ends.
+    const more = v.name === 'big' || page === 0;
+    return Promise.resolve({ ok: true, json: () => Promise.resolve({ data: { repository: { refs: {
+      pageInfo: { hasNextPage: more, endCursor: more ? String(page + 1) : null },
+      nodes: [{ name: `PROJ-${page}-${v.name}`, target: { committedDate: `2026-07-0${page + 1}T00:00:00Z` } }, { name: 'PROJ-tag', target: {} }],
+    } } } }) });
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    const cfg: GithubConfig = { token: 't', org: 'o', repos: ['small', 'big'], username: 'me' };
+    const { branches, errors } = await fetchBranches(cfg, 'PROJ');
+    expect(errors).toEqual([]);
+    expect(afters).toEqual([null, '1', null, '1', '2', '3', '4']);
+    expect(BRANCH_PAGES).toBe(5);
+    expect(branches.filter(b => b.repo === 'o/small')).toEqual([
+      { repo: 'o/small', name: 'PROJ-0-small', committedAt: '2026-07-01T00:00:00Z' }, { repo: 'o/small', name: 'PROJ-tag', committedAt: null },
+      { repo: 'o/small', name: 'PROJ-1-small', committedAt: '2026-07-02T00:00:00Z' }, { repo: 'o/small', name: 'PROJ-tag', committedAt: null },
+    ]);
+    expect(branches.filter(b => b.repo === 'o/big' && b.name !== 'PROJ-tag').map(b => b.name)).toEqual(['PROJ-0-big', 'PROJ-1-big', 'PROJ-2-big', 'PROJ-3-big', 'PROJ-4-big']);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0]![0]).toContain('o/big has more than 500 branches matching "PROJ"');
+    await fetchBranches(cfg, 'PROJ');
+    expect(warn).toHaveBeenCalledTimes(1);
+  } finally { warn.mockRestore(); }
 });

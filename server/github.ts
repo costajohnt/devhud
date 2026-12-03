@@ -593,27 +593,50 @@ export async function fetchPrs(cfg: GithubConfig): Promise<{ prs: Pr[]; errors: 
 }
 
 // Branches whose name contains `query` (GitHub matches it as a
-// case-insensitive substring), newest commit first: the auto-start trigger
-// for a card with no PR yet (#176). One request per repo, sent only by
-// autoTransitionStartedCards; each repo fails alone, like fetchPrs.
-// ponytail: 100 newest matching branches per repo; page if a project ever
-// keeps more than that open.
-const BRANCH_QUERY = `query($owner: String!, $name: String!, $q: String!) {
+// case-insensitive substring), with their head commit's date: the auto-start
+// trigger for a card with no PR yet (#176). Sent only by
+// autoTransitionStartedCards; each repo fails alone, like fetchPrs. A short
+// project key matches plenty of unrelated names, so the refs are paged,
+// alphabetically (GitHub's TAG_COMMIT_DATE order does not order branches),
+// up to BRANCH_PAGES pages of 100 per repo per tick.
+// ponytail: past the cap, later names are not seen; a warning says so once
+// per repo per process. Raise BRANCH_PAGES if a real repo hits it.
+export const BRANCH_PAGES = 5;
+const branchCapWarned = new Set<string>();
+const BRANCH_QUERY = `query($owner: String!, $name: String!, $q: String!, $after: String) {
   repository(owner: $owner, name: $name) {
-    refs(refPrefix: "refs/heads/", query: $q, first: 100, orderBy: { field: TAG_COMMIT_DATE, direction: DESC }) { nodes { name } }
+    refs(refPrefix: "refs/heads/", query: $q, first: 100, after: $after, orderBy: { field: ALPHABETICAL, direction: ASC }) {
+      pageInfo { hasNextPage endCursor }
+      nodes { name target { ... on Commit { committedDate } } }
+    }
   }
 }`;
+interface BranchPage { repository?: { refs?: {
+  pageInfo?: { hasNextPage?: boolean; endCursor?: string | null } | null;
+  nodes?: ({ name?: string; target?: { committedDate?: string } | null } | null)[] | null;
+} | null } | null }
 
-export async function fetchBranches(cfg: GithubConfig, query: string): Promise<{ branches: { repo: string; name: string }[]; errors: string[] }> {
-  const branches: { repo: string; name: string }[] = [];
+export async function fetchBranches(cfg: GithubConfig, query: string): Promise<{ branches: { repo: string; name: string; committedAt: string | null }[]; errors: string[] }> {
+  const branches: { repo: string; name: string; committedAt: string | null }[] = [];
   const errors: string[] = [];
   for (const repo of cfg.repos) {
     const full = qualifyRepo(repo, cfg.org);
     try {
       const [owner, name] = full.split('/');
-      const data = await graphql<{ repository?: { refs?: { nodes?: ({ name?: string } | null)[] | null } | null } | null }>(
-        BRANCH_QUERY, { owner, name, q: query }, resolveIdentity(cfg, full).token);
-      for (const n of data.repository?.refs?.nodes ?? []) if (n?.name) branches.push({ repo: full, name: n.name });
+      const { token } = resolveIdentity(cfg, full);
+      let after: string | null = null;
+      for (let page = 1; ; page++) {
+        const data: BranchPage = await graphql<BranchPage>(BRANCH_QUERY, { owner, name, q: query, after }, token);
+        const refs = data.repository?.refs;
+        for (const n of refs?.nodes ?? []) if (n?.name) branches.push({ repo: full, name: n.name, committedAt: n.target?.committedDate ?? null });
+        after = refs?.pageInfo?.hasNextPage ? refs.pageInfo.endCursor ?? null : null;
+        if (!after) break;
+        if (page === BRANCH_PAGES) {
+          if (!branchCapWarned.has(full)) console.warn(`devhud: ${full} has more than ${BRANCH_PAGES * 100} branches matching "${query}"; auto-start reads the first ${BRANCH_PAGES * 100} by name`);
+          branchCapWarned.add(full);
+          break;
+        }
+      }
     } catch (e) {
       errors.push(`${full}: ${(e as Error).message}`);
     }

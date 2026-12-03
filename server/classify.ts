@@ -129,6 +129,10 @@ export function statusAttention(cs: CardState): { attention: string[]; events: E
 // How long per-card state survives unseen (refresh.ts prunes after this), and
 // so how old a merge can be and still raise merged_not_in_test.
 export const CARD_STATE_RETENTION_DAYS = 90;
+// Recent enough to still be news: a merge for merged_not_in_test, a branch
+// head commit for auto-start (#176). An unknown or unparseable time is not.
+export const withinRetention = (at: string | null | undefined, now: string): boolean =>
+  !!at && Date.parse(now) - Date.parse(at) < CARD_STATE_RETENTION_DAYS * 86_400_000;
 
 export interface ClassifyResult {
   attention: string[];
@@ -245,7 +249,7 @@ export function classifyCard({ card, pr, cs, statuses, username, usernames, igno
   // Merges older than the card-state retention window never flag: a card
   // whose state was pruned (Done, quiet for 90 days) and then reopened has
   // lost its reachedTestAt, and its months-old merge is not news.
-  const recentMerge = !pr?.mergedAt || Date.parse(now) - Date.parse(pr.mergedAt) < CARD_STATE_RETENTION_DAYS * 86_400_000;
+  const recentMerge = !pr?.mergedAt || withinRetention(pr.mergedAt, now);
   if (pr?.state === 'merged' && recentMerge && isPreTest(card, statuses) && !reachedTestSinceMerge(cs, pr)) {
     raise('merged_not_in_test', { id: `${pr.repo}#${pr.number}`, at: pr.mergedAt, actor: null });
   }

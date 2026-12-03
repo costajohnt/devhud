@@ -14,7 +14,7 @@ import { refresh } from './refresh.ts';
 import { DEFAULT_AUTO_TRANSITION, loadConfig } from './config.ts';
 import { fetchBranches } from './github.ts';
 import { mentions } from './link.ts';
-import { autoStartId, autoTransitionId, hasQaInstructions, isAutoStartId, isBlocked, isCanceled, isDone, isPreTest, isTodo, primaryStatus, sameStatus } from './classify.ts';
+import { autoStartId, autoTransitionId, hasQaInstructions, isAutoStartId, isBlocked, isCanceled, isDone, isPreTest, isTodo, primaryStatus, sameStatus, withinRetention } from './classify.ts';
 import { adfToText, basicAuth, fetchStatusChanges, jiraFetch, statusCategory, type AdfNode } from './jira.ts';
 import type { AutoTransitionConfig, AutoTransitionRecord, Card, Config, Item, JiraConfig, Pr, Snapshot, State, StatusNames, WriteGateResult, WriteResult } from './types.ts';
 
@@ -93,14 +93,18 @@ export interface LiveStatus extends Pick<Card, 'status' | 'statusCategory'> {
   fixVersions?: string[];
   labels?: string[];
   description?: AdfNode | null;
+  // The assignee's accountId, null when unassigned, undefined when the
+  // response carried no assignee field (auto-start's live check, #176).
+  assigneeId?: string | null;
 }
 
 export async function getIssueStatus(cfg: JiraConfig, key: string, withChanges = true): Promise<LiveStatus> {
   const url = new URL(`/rest/api/3/issue/${encodeURIComponent(key)}`, cfg.baseUrl);
-  url.searchParams.set('fields', 'status,fixVersions,labels,description');
+  url.searchParams.set('fields', 'status,fixVersions,labels,description,assignee');
   const data = await (await jiraFetch(url, basicAuth(cfg))).json() as { fields?: {
     status?: { name?: string; statusCategory?: { key?: string } };
     fixVersions?: { name?: string }[]; labels?: string[]; description?: AdfNode | null;
+    assignee?: { accountId?: string } | null;
   } };
   const f = data.fields;
   return {
@@ -109,6 +113,7 @@ export async function getIssueStatus(cfg: JiraConfig, key: string, withChanges =
     fixVersions: (f?.fixVersions ?? []).map(v => v.name ?? '').filter(Boolean),
     labels: f?.labels ?? [],
     description: f?.description ?? null,
+    ...(f && 'assignee' in f ? { assigneeId: f.assignee?.accountId ?? null } : {}),
     ...(withChanges ? { statusChanges: await fetchStatusChanges(cfg, key) } : {}),
   };
 }
@@ -660,18 +665,25 @@ export async function autoTransitionMergedCards({ state, configPath, loadConfigF
 //    success or failure, so a workflow with no In Progress transition logs
 //    one error, not one every tick).
 //  - Started: its linked PR is open (draft or not; link.ts decides the
-//    link), else a branch in a configured repo names its key (link.ts
-//    mentions: word-bounded, so PROJ-1 is not PROJ-12). Branches come from
-//    one refs query per repo (github.ts fetchBranches), sent only when some
-//    eligible card has no open PR. A repo whose query fails (no identity,
-//    no access, GitHub down) is logged and skipped; the cards it would have
+//    link), else, for a card with no linked PR at all, a branch in a
+//    configured repo names its key (link.ts mentions: word-bounded, so
+//    PROJ-1 is not PROJ-12) and its head commit is within
+//    CARD_STATE_RETENTION_DAYS (withinRetention, the merged rule's window).
+//    A merged or closed PR's leftover branch never counts. Branches come from
+//    the paged refs query (github.ts fetchBranches), sent only when some
+//    eligible card has no PR. A repo whose query fails (no identity, no
+//    access, GitHub down) is logged and skipped; the cards it would have
 //    matched are tried next tick. Commits are not a trigger: a commit with
 //    no branch or PR would need a commit search per repo per tick.
-//  - Live re-check: the status is read from Jira just before the POST. A
-//    card no longer in a To Do status (a human started, blocked or closed
-//    it) is skipped and recorded. So is one whose changelog shows it was In
-//    Progress (or anything after) before: a human moved it back, and an old
-//    branch must not undo that.
+//  - Live re-check: status and assignee are read from Jira just before the
+//    POST. A card no longer in a To Do status (a human started, blocked or
+//    closed it) or no longer assigned to the user is skipped and recorded.
+//    So is one whose changelog shows it was In Progress (or anything after)
+//    before: a human moved it back, and an old branch must not undo that.
+//    The changelog read is the newest 100 histories (jira.ts
+//    fetchStatusChanges), so an older trip through In Progress is not seen.
+//    An answer with no status or no assignee field is retried next tick,
+//    like a failed GET, and never recorded.
 //  - Success is a quiet trail event (refresh.ts cardTrail, "devhud moved to
 //    In Progress"), not a Needs Attention item. A failed POST or a read-back
 //    elsewhere raises auto_start_blocked (classify.ts startAttention).
@@ -705,12 +717,18 @@ export async function autoTransitionStartedCards({ state, configPath, loadConfig
   for (const item of eligible) {
     if (item.pr?.state === 'open') triggers.set(item.key, { pr: `${item.pr.repo}#${item.pr.number}` });
   }
-  const noPr = eligible.filter(item => !triggers.has(item.key));
+  // A card whose linked PR is merged or closed is not searched: that PR's
+  // leftover head branch is old work, not a start.
+  const noPr = eligible.filter(item => !item.pr);
   if (noPr.length) {
     const { branches, errors } = await fetchBranchesFn(config.github, projectKey);
     for (const e of errors) console.error(`auto-transition: branch lookup failed — ${e}`);
+    // Same window as a merge raising merged_not_in_test: an older branch head
+    // is not work starting now (and enabling the flag must not sweep every
+    // card with an ancient branch).
+    const recent = branches.filter(b => withinRetention(b.committedAt, now()));
     for (const item of noPr) {
-      const b = branches.find(b => mentions(b.name, item.key));
+      const b = recent.find(b => mentions(b.name, item.key));
       if (b) triggers.set(item.key, { branch: `${b.repo}:${b.name}` });
     }
   }
@@ -726,11 +744,18 @@ export async function autoTransitionStartedCards({ state, configPath, loadConfig
       console.error(`auto-transition: ${item.key} live status check failed — ${(e as Error).message} (will retry next tick)`);
       continue;
     }
+    // No status or no assignee field is an unreadable answer, not a change:
+    // retried next tick like a failed GET, never recorded.
+    if (!live.status || live.assigneeId === undefined) {
+      console.error(`auto-transition: ${item.key} live status check returned no status or assignee (will retry next tick)`);
+      continue;
+    }
     const skip = (reason: string) => {
       console.log(`auto-transition: ${item.key} skipped — ${reason}`);
       run.ledger[id] = { at: now(), ok: false, skipped: true, error: reason.slice(0, 200) };
     };
-    if (!notStarted(live)) { skip(`status changed: ${seen} -> ${live.status || '(none)'}`); continue; }
+    if (!notStarted(live)) { skip(`status changed: ${seen} -> ${live.status}`); continue; }
+    if (live.assigneeId !== config.jira.accountId) { skip(`assignee changed: ${live.assigneeId ?? 'unassigned'}`); continue; }
     // By name: the changelog carries no status category.
     const before = (live.statusChanges ?? []).find(c => {
       const s = { status: c.to, statusCategory: '' as const };
