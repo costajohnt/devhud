@@ -27,7 +27,7 @@
     "pack:check": "node scripts/pack-check.ts"
   },
   "devDependencies": {
-    "@types/node": "^26.6.5",
+    "@types/node": "^26.6.11",
     "happy-dom": "^21.0.4",
     "oxlint": "^1.89.0",
     "typescript": "^7.0.2",
