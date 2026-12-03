@@ -3,7 +3,7 @@
 // table (reasons.ts). Derived purely from the snapshot's board items, so it
 // is rebuilt after every refresh and every action and can never drift from
 // the highlights the board shows.
-import { autoTransitionId, primaryStatus, sameStatus } from './classify.ts';
+import { autoStartId, autoTransitionId, primaryStatus, sameStatus } from './classify.ts';
 import { REASONS, QUEUE_REASONS, isReason } from './reasons.ts';
 import type { AutoTransitionRecord, Item, JiraStatuses, QueueEntry, ReviewRequest, Snapshot, StatusGroup, UnlinkedPr } from './types.ts';
 
@@ -72,6 +72,8 @@ function entry(item: Item, reason: string, statuses: JiraStatuses, ledger?: Ledg
       const rec = pr ? ledger?.[autoTransitionId(item.key, pr)] : undefined;
       return { ...base, title: `${item.key} not moved to ${primaryStatus(statuses.inTest)}: needs a decision`, url: item.jiraUrl, detail: rec?.error ?? null };
     }
+    case 'auto_start_blocked':
+      return { ...base, title: `${item.key} not moved to ${primaryStatus(statuses.inProgress ?? 'In Progress')}: needs a decision`, url: item.jiraUrl, detail: ledger?.[autoStartId(item.key)]?.error ?? null };
     default:
       return null;
   }

@@ -12,9 +12,11 @@
 import { createHash } from 'node:crypto';
 import { refresh } from './refresh.ts';
 import { DEFAULT_AUTO_TRANSITION, loadConfig } from './config.ts';
-import { autoTransitionId, hasQaInstructions, isPreTest, primaryStatus, sameStatus } from './classify.ts';
+import { fetchBranches } from './github.ts';
+import { mentions } from './link.ts';
+import { autoStartId, autoTransitionId, hasQaInstructions, isAutoStartId, isBlocked, isCanceled, isDone, isPreTest, isTodo, primaryStatus, sameStatus, withinRetention } from './classify.ts';
 import { adfToText, basicAuth, fetchStatusChanges, jiraFetch, statusCategory, type AdfNode } from './jira.ts';
-import type { AutoTransitionConfig, AutoTransitionRecord, Card, Config, Item, JiraConfig, Pr, State, WriteGateResult, WriteResult } from './types.ts';
+import type { AutoTransitionConfig, AutoTransitionRecord, Card, Config, Item, JiraConfig, Pr, Snapshot, State, StatusNames, WriteGateResult, WriteResult } from './types.ts';
 
 interface JiraTransition {
   id: string;
@@ -91,14 +93,18 @@ export interface LiveStatus extends Pick<Card, 'status' | 'statusCategory'> {
   fixVersions?: string[];
   labels?: string[];
   description?: AdfNode | null;
+  // The assignee's accountId, null when unassigned, undefined when the
+  // response carried no assignee field (auto-start's live check, #176).
+  assigneeId?: string | null;
 }
 
 export async function getIssueStatus(cfg: JiraConfig, key: string, withChanges = true): Promise<LiveStatus> {
   const url = new URL(`/rest/api/3/issue/${encodeURIComponent(key)}`, cfg.baseUrl);
-  url.searchParams.set('fields', 'status,fixVersions,labels,description');
+  url.searchParams.set('fields', 'status,fixVersions,labels,description,assignee');
   const data = await (await jiraFetch(url, basicAuth(cfg))).json() as { fields?: {
     status?: { name?: string; statusCategory?: { key?: string } };
     fixVersions?: { name?: string }[]; labels?: string[]; description?: AdfNode | null;
+    assignee?: { accountId?: string } | null;
   } };
   const f = data.fields;
   return {
@@ -107,6 +113,7 @@ export async function getIssueStatus(cfg: JiraConfig, key: string, withChanges =
     fixVersions: (f?.fixVersions ?? []).map(v => v.name ?? '').filter(Boolean),
     labels: f?.labels ?? [],
     description: f?.description ?? null,
+    ...(f && 'assignee' in f ? { assigneeId: f.assignee?.accountId ?? null } : {}),
     ...(withChanges ? { statusChanges: await fetchStatusChanges(cfg, key) } : {}),
   };
 }
@@ -361,6 +368,123 @@ export function planReadiness(card: Pick<Card, 'labels' | 'fixVersions' | 'descr
 // created later, gets one retry a day.
 export const readinessKey = (r: Readiness, day = ''): string => createHash('sha256').update(JSON.stringify(r) + day).digest('hex').slice(0, 16);
 
+// What every auto-transition rule (merged -> In Test #175, started -> In
+// Progress #176) runs behind. The config is read fresh from disk, never a
+// long-lived in-memory copy, and fails closed (same rule as performWrite),
+// so flipping writeEnabled or the rule's flag off stops the very next tick
+// without a restart. Then the rule's own opt-in flag, the write gate
+// (writeEnabled, never demo), and a snapshot no source degraded: on a Jira
+// outage refresh falls back to lastCards, whose statuses may be stale.
+function autoGate(flag: 'autoTransitionMerged' | 'autoTransitionStarted', state: State, configPath: string | undefined, loadConfigFn: typeof loadConfig): { config: Config; snapshot: Snapshot } | null {
+  let config: Config;
+  try {
+    config = loadConfigFn(configPath);
+  } catch (e) {
+    console.error(`auto-transition: config re-read failed (${(e as Error).message}); skipping`);
+    return null;
+  }
+  if (!config[flag] || checkWriteGate(config).blocked) return null;
+  const snapshot = state.snapshot;
+  if (!snapshot || snapshot.errors?.jira || snapshot.errors?.github) return null;
+  return { config, snapshot };
+}
+
+type AutoEvent = Pick<AutoTransitionRecord, 'from' | 'pr' | 'branch' | 'wrote' | 'seenInTest' | 'leftTest'>;
+
+// The POST, read-back and ledger half both rules share. target is the status
+// the rule moves cards to; a POST counts only once Jira reads the card back
+// in it.
+function autoLedger({ state, config, target, now, transitionCardFn, getIssueStatusFn }: {
+  state: State; config: Config; target: StatusNames; now: () => string;
+  transitionCardFn: typeof transitionCard; getIssueStatusFn: typeof getIssueStatus;
+}) {
+  const ledger = (state.autoTransitioned ??= {});
+  const counts = { succeeded: 0, failed: 0 };
+  // Settle a POSTed transition from its read-back status ('' = unreadable).
+  const settle = (id: string, key: string, event: AutoEvent, back: string) => {
+    if (sameStatus(back, target)) {
+      console.log(`auto-transition: ${key} ${event.from} -> ${back}${event.wrote?.length ? ` (set ${event.wrote.join(', ')})` : ''}`);
+      ledger[id] = { at: now(), ok: true, ...event, to: back };
+      counts.succeeded++;
+      return;
+    }
+    const error = back ? `transitioned, but Jira reads the status back as ${back}` : 'transitioned, but the status could not be read back';
+    console.error(`auto-transition: ${key} ${error} (not retried for ${event.pr ?? event.branch})`);
+    ledger[id] = { at: now(), ok: false, error: error.slice(0, 200), ...event, ...(back ? { to: back } : {}) };
+    counts.failed++;
+  };
+  const readBack = async (key: string): Promise<string | null> => {
+    try {
+      return (await getIssueStatusFn(config.jira, key, false)).status;
+    } catch (e) {
+      console.error(`auto-transition: ${key} read-back failed — ${(e as Error).message}`);
+      return null;
+    }
+  };
+  return {
+    ledger,
+    counts,
+    // Last tick's POSTs (of the ids `mine` accepts) whose read-back failed:
+    // one more read, then settled either way (the card may no longer be a
+    // candidate once it moved). By now the card may have moved on (a tester
+    // took it from In Test to QA Passed), so the move counts if the board
+    // already saw the card in the target status, or the changelog has it
+    // entering the target since just before the POST. rec.at is stamped
+    // before the POST; the 5 minute margin absorbs clock skew.
+    async settlePending(mine: (id: string) => boolean) {
+      for (const [id, rec] of Object.entries(ledger)) {
+        if (!rec.readBackPending || !mine(id)) continue;
+        const key = id.slice(0, id.indexOf('@'));
+        let live: LiveStatus | null = null;
+        try {
+          live = await getIssueStatusFn(config.jira, key);
+        } catch (e) {
+          console.error(`auto-transition: ${key} read-back failed again — ${(e as Error).message}`);
+        }
+        const since = Date.parse(rec.at) - 5 * 60_000;
+        const reached = rec.seenInTest ? rec.to ?? primaryStatus(target)
+          : live && sameStatus(live.status, target) ? live.status
+          : live?.statusChanges?.find(c => sameStatus(c.to, target) && Date.parse(c.at) >= since)?.to;
+        settle(id, key, {
+          from: rec.from, pr: rec.pr, ...(rec.branch ? { branch: rec.branch } : {}), ...(rec.wrote ? { wrote: rec.wrote } : {}),
+          ...(rec.seenInTest ? { seenInTest: true } : {}), ...(rec.leftTest ? { leftTest: true } : {}),
+        }, reached ?? live?.status ?? '');
+      }
+    },
+    // POST the move, then read the status back. A workflow post-function or
+    // a same-named transition can land the card somewhere else, and that is
+    // not a success. An unreadable status is not a failure yet: next tick
+    // reads it once more (settlePending). Every outcome is recorded, so the
+    // attempt is never repeated.
+    async move(id: string, key: string, event: AutoEvent) {
+      const postedAt = now();
+      try {
+        await transitionCardFn(config.jira, key, primaryStatus(target));
+      } catch (e) {
+        const message = (e as Error).message;
+        console.error(`auto-transition: ${key} failed — ${message} (not retried for ${event.pr ?? event.branch})`);
+        ledger[id] = { at: now(), ok: false, error: message.slice(0, 200), ...event };
+        counts.failed++;
+        return;
+      }
+      const back = await readBack(key);
+      if (back === null) {
+        ledger[id] = { at: postedAt, ok: false, readBackPending: true, error: 'transitioned; status read-back pending', ...event };
+        return;
+      }
+      settle(id, key, event, back);
+    },
+    // Bound the ledger, oldest dropped first.
+    prune() {
+      const ids = Object.keys(ledger);
+      if (ids.length > AUTO_TRANSITIONED_MAX) {
+        ids.sort((a, b) => ledger[a]!.at.localeCompare(ledger[b]!.at));
+        for (const old of ids.slice(0, ids.length - AUTO_TRANSITIONED_MAX)) delete ledger[old];
+      }
+    },
+  };
+}
+
 // After each tick's refresh, move cards flagged merged_not_in_test to the In
 // Test status. Called from the tick in index.ts before it broadcasts.
 //
@@ -420,31 +544,16 @@ export async function autoTransitionMergedCards({ state, configPath, loadConfigF
   updateIssueFn?: typeof updateIssue;
   now?: () => string;
 }): Promise<AutoTransitionResult> {
-  const none = { attempted: 0, succeeded: 0, failed: 0 };
-  // Same fail-closed rule as performWrite: the gate is read fresh from disk,
-  // never from a long-lived in-memory config, so flipping writeEnabled or
-  // autoTransitionMerged off stops the very next tick without a restart.
-  let config: Config;
-  try {
-    config = loadConfigFn(configPath);
-  } catch (e) {
-    console.error(`auto-transition: config re-read failed (${(e as Error).message}); skipping`);
-    return none;
-  }
-  if (!config.autoTransitionMerged) return none;
-
-  const gate = checkWriteGate(config);
-  if (gate.blocked) return none;
-
-  const snapshot = state.snapshot;
-  if (!snapshot) return none;
-  if (snapshot.errors?.jira || snapshot.errors?.github) return none;
+  const gate = autoGate('autoTransitionMerged', state, configPath, loadConfigFn);
+  if (!gate) return { attempted: 0, succeeded: 0, failed: 0 };
+  const { config, snapshot } = gate;
 
   const statuses = config.jira.statuses;
   const rules = config.autoTransition ?? DEFAULT_AUTO_TRANSITION;
+  const run = autoLedger({ state, config, target: statuses.inTest, now, transitionCardFn, getIssueStatusFn });
+  const { ledger, counts } = run;
   const lastCards = new Map((state.lastCards ?? []).map(c => [c.key, c]));
   const lastPrs = new Map((state.lastPrs ?? []).map(p => [`${p.repo}#${p.number}`, p]));
-  const ledger = (state.autoTransitioned ??= {});
   const prInfo = (item: Item): PrInfo => {
     const p = lastPrs.get(`${item.pr!.repo}#${item.pr!.number}`);
     return { title: p?.title ?? '', url: item.pr!.url, body: p?.body ?? '', ...(p?.baseBranch ? { baseBranch: p.baseBranch } : {}) };
@@ -457,54 +566,9 @@ export async function autoTransitionMergedCards({ state, configPath, loadConfigF
     const card = lastCards.get(item.key);
     return !!rec.retryKey && !!card && readinessKey(planReadiness(card, prInfo(item), rules), rec.writeFailed ? today() : '') !== rec.retryKey;
   };
-  let succeeded = 0;
-  let failed = 0;
-  // Settle a POSTed transition from its read-back status ('' = unreadable).
-  const settle = (id: string, key: string, event: Pick<AutoTransitionRecord, 'from' | 'pr' | 'wrote' | 'seenInTest' | 'leftTest'>, back: string) => {
-    if (sameStatus(back, statuses.inTest)) {
-      console.log(`auto-transition: ${key} ${event.from} -> ${back}${event.wrote?.length ? ` (set ${event.wrote.join(', ')})` : ''}`);
-      ledger[id] = { at: now(), ok: true, ...event, to: back };
-      succeeded++;
-      return;
-    }
-    const error = back ? `transitioned, but Jira reads the status back as ${back}` : 'transitioned, but the status could not be read back';
-    console.error(`auto-transition: ${key} ${error} (not retried for ${event.pr})`);
-    ledger[id] = { at: now(), ok: false, error: error.slice(0, 200), ...event, ...(back ? { to: back } : {}) };
-    failed++;
-  };
-  const readBack = async (key: string): Promise<string | null> => {
-    try {
-      return (await getIssueStatusFn(config.jira, key, false)).status;
-    } catch (e) {
-      console.error(`auto-transition: ${key} read-back failed — ${(e as Error).message}`);
-      return null;
-    }
-  };
-  // Last tick's POSTs whose read-back failed: one more read, then settled
-  // either way (the card may no longer be a candidate once it moved). By now
-  // the card may have moved on (a tester took it from In Test to QA Passed),
-  // so the move counts if the board already saw the card In Test, or the
-  // changelog has it entering In Test since just before the POST. rec.at is
-  // stamped before the POST; the 5 minute margin absorbs clock skew, and the
-  // pre-POST changelog check already ruled out an earlier post-merge In Test.
-  for (const [id, rec] of Object.entries(ledger)) {
-    if (!rec.readBackPending) continue;
-    const key = id.slice(0, id.indexOf('@'));
-    let live: LiveStatus | null = null;
-    try {
-      live = await getIssueStatusFn(config.jira, key);
-    } catch (e) {
-      console.error(`auto-transition: ${key} read-back failed again — ${(e as Error).message}`);
-    }
-    const since = Date.parse(rec.at) - 5 * 60_000;
-    const reached = rec.seenInTest ? rec.to ?? primaryStatus(statuses.inTest)
-      : live && sameStatus(live.status, statuses.inTest) ? live.status
-      : live?.statusChanges?.find(c => sameStatus(c.to, statuses.inTest) && Date.parse(c.at) >= since)?.to;
-    settle(id, key, {
-      from: rec.from, pr: rec.pr, ...(rec.wrote ? { wrote: rec.wrote } : {}),
-      ...(rec.seenInTest ? { seenInTest: true } : {}), ...(rec.leftTest ? { leftTest: true } : {}),
-    }, reached ?? live?.status ?? '');
-  }
+  // The pre-POST changelog check below already ruled out an earlier
+  // post-merge In Test for these.
+  await run.settlePending(id => !isAutoStartId(id));
 
   // Items have already had acked reasons filtered out by classifyCard, but
   // the spec asks for an explicit ack check here too — belt-and-braces.
@@ -564,7 +628,7 @@ export async function autoTransitionMergedCards({ state, configPath, loadConfigF
     const block = (error: string, after: Readiness, extra: Partial<AutoTransitionRecord> = {}) => {
       console.log(`auto-transition: ${item.key} blocked — ${error}`);
       ledger[id] = { at: now(), ok: false, error: error.slice(0, 200), retryKey: readinessKey(after, extra.writeFailed ? today() : ''), ...(wrote.length ? { wrote: [...wrote] } : {}), ...extra };
-      failed++;
+      counts.failed++;
     };
     if (plan.multiPr) { block(`labelled ${rules.multiPrLabel}: other PRs may still be open`, plan, { multiPr: true }); continue; }
     if (plan.error) { block(plan.error, plan); continue; }
@@ -585,31 +649,129 @@ export async function autoTransitionMergedCards({ state, configPath, loadConfigF
     }
     if (writeError) { block(writeError, after, { writeFailed: true }); continue; }
 
-    const event = { from: live.status, pr: prName, ...(wrote.length ? { wrote } : {}) };
-    const postedAt = now();
+    await run.move(id, item.key, { from: live.status, pr: prName, ...(wrote.length ? { wrote } : {}) });
+  }
+  run.prune();
+  return { attempted: candidates.length, ...counts };
+}
+
+// After each tick's refresh, move cards whose work has started to In
+// Progress (#176). Same gates, live re-check, read-back and once-only
+// ledger as autoTransitionMergedCards, through the same helpers.
+//
+//  - Eligible: a card of the configured project assigned to the user, in a
+//    To Do-category status (New, To Do, Assigned; isTodo), never Blocked,
+//    Canceled or Done, with no ledger entry yet (autoStartId: once per card,
+//    success or failure, so a workflow with no In Progress transition logs
+//    one error, not one every tick).
+//  - Started: its linked PR is open (draft or not; link.ts decides the
+//    link), else, for a card with no linked PR at all, a branch in a
+//    configured repo names its key (link.ts mentions: word-bounded, so
+//    PROJ-1 is not PROJ-12) and its head commit is within
+//    CARD_STATE_RETENTION_DAYS (withinRetention, the merged rule's window).
+//    A merged or closed PR's leftover branch never counts. Branches come from
+//    the paged refs query (github.ts fetchBranches), sent only when some
+//    eligible card has no PR. A repo whose query fails (no identity, no
+//    access, GitHub down) is logged and skipped; the cards it would have
+//    matched are tried next tick. Commits are not a trigger: a commit with
+//    no branch or PR would need a commit search per repo per tick.
+//  - Live re-check: status and assignee are read from Jira just before the
+//    POST. A card no longer in a To Do status (a human started, blocked or
+//    closed it) or no longer assigned to the user is skipped and recorded.
+//    So is one whose changelog shows it was In Progress (or anything after)
+//    before: a human moved it back, and an old branch must not undo that.
+//    The changelog read is the newest 100 histories (jira.ts
+//    fetchStatusChanges), so an older trip through In Progress is not seen.
+//    An answer with no status or no assignee field is retried next tick,
+//    like a failed GET, and never recorded.
+//  - Success is a quiet trail event (refresh.ts cardTrail, "devhud moved to
+//    In Progress"), not a Needs Attention item. A failed POST or a read-back
+//    elsewhere raises auto_start_blocked (classify.ts startAttention).
+export async function autoTransitionStartedCards({ state, configPath, loadConfigFn = loadConfig, transitionCardFn = transitionCard, getIssueStatusFn = getIssueStatus, fetchBranchesFn = fetchBranches, now = () => new Date().toISOString() }: {
+  state: State;
+  configPath?: string;
+  loadConfigFn?: typeof loadConfig;
+  transitionCardFn?: typeof transitionCard;
+  getIssueStatusFn?: typeof getIssueStatus;
+  fetchBranchesFn?: typeof fetchBranches;
+  now?: () => string;
+}): Promise<AutoTransitionResult> {
+  const gate = autoGate('autoTransitionStarted', state, configPath, loadConfigFn);
+  if (!gate) return { attempted: 0, succeeded: 0, failed: 0 };
+  const { config, snapshot } = gate;
+  const { statuses, projectKey } = config.jira;
+  const run = autoLedger({ state, config, target: statuses.inProgress ?? 'In Progress', now, transitionCardFn, getIssueStatusFn });
+  await run.settlePending(isAutoStartId);
+
+  const notStarted = (c: Pick<Card, 'status' | 'statusCategory'>) =>
+    isTodo(c, statuses) && !isBlocked(c, statuses) && !isCanceled(c, statuses) && !isDone(c, statuses);
+  const lastCards = new Map((state.lastCards ?? []).map(c => [c.key, c]));
+  const eligible = snapshot.groups.flatMap(g => g.items).filter(item => {
+    if (!item.key.startsWith(`${projectKey}-`) || run.ledger[autoStartId(item.key)]) return false;
+    const card = lastCards.get(item.key);
+    if (card?.assigneeId !== undefined && card.assigneeId !== card.myAccountId) return false;
+    return notStarted(card ?? { status: item.jiraStatus });
+  });
+
+  const triggers = new Map<string, Pick<AutoTransitionRecord, 'pr' | 'branch'>>();
+  for (const item of eligible) {
+    if (item.pr?.state === 'open') triggers.set(item.key, { pr: `${item.pr.repo}#${item.pr.number}` });
+  }
+  // A card whose linked PR is merged or closed is not searched: that PR's
+  // leftover head branch is old work, not a start.
+  const noPr = eligible.filter(item => !item.pr);
+  if (noPr.length) {
+    const { branches, errors } = await fetchBranchesFn(config.github, projectKey);
+    for (const e of errors) console.error(`auto-transition: branch lookup failed — ${e}`);
+    // Same window as a merge raising merged_not_in_test: an older branch head
+    // is not work starting now (and enabling the flag must not sweep every
+    // card with an ancient branch).
+    const recent = branches.filter(b => withinRetention(b.committedAt, now()));
+    for (const item of noPr) {
+      const b = recent.find(b => mentions(b.name, item.key));
+      if (b) triggers.set(item.key, { branch: `${b.repo}:${b.name}` });
+    }
+  }
+
+  const candidates = eligible.filter(item => triggers.has(item.key));
+  for (const item of candidates) {
+    const id = autoStartId(item.key);
+    const seen = lastCards.get(item.key)?.status ?? item.jiraStatus;
+    let live: LiveStatus;
     try {
-      await transitionCardFn(config.jira, item.key, primaryStatus(statuses.inTest));
+      live = await getIssueStatusFn(config.jira, item.key);
     } catch (e) {
-      const message = (e as Error).message;
-      console.error(`auto-transition: ${item.key} failed — ${message} (not retried for ${prName})`);
-      ledger[id] = { at: now(), ok: false, error: message.slice(0, 200), ...event };
-      failed++;
+      console.error(`auto-transition: ${item.key} live status check failed — ${(e as Error).message} (will retry next tick)`);
       continue;
     }
-    // Read back: a workflow post-function or a same-named transition can land
-    // the card somewhere else, and that is not a success. An unreadable
-    // status is not a failure yet: next tick reads it once more.
-    const back = await readBack(item.key);
-    if (back === null) {
-      ledger[id] = { at: postedAt, ok: false, readBackPending: true, error: 'transitioned; status read-back pending', ...event };
+    // No status or no assignee field is an unreadable answer, not a change:
+    // retried next tick like a failed GET, never recorded.
+    if (!live.status || live.assigneeId === undefined) {
+      console.error(`auto-transition: ${item.key} live status check returned no status or assignee (will retry next tick)`);
       continue;
     }
-    settle(id, item.key, event, back);
+    const skip = (reason: string) => {
+      console.log(`auto-transition: ${item.key} skipped — ${reason}`);
+      run.ledger[id] = { at: now(), ok: false, skipped: true, error: reason.slice(0, 200) };
+    };
+    if (!notStarted(live)) { skip(`status changed: ${seen} -> ${live.status}`); continue; }
+    if (live.assigneeId !== config.jira.accountId) { skip(`assignee changed: ${live.assigneeId ?? 'unassigned'}`); continue; }
+    // By name: the changelog carries no status category.
+    const before = (live.statusChanges ?? []).find(c => {
+      const s = { status: c.to, statusCategory: '' as const };
+      return isPreTest(s, statuses) || sameStatus(c.to, statuses.inTest) || isDone(s, statuses);
+    });
+    if (before) { skip(`already went to ${before.to} (${before.at}); not moving it again`); continue; }
+    await run.move(id, item.key, { from: live.status, ...triggers.get(item.key) });
   }
-  const ids = Object.keys(ledger);
-  if (ids.length > AUTO_TRANSITIONED_MAX) {
-    ids.sort((a, b) => ledger[a]!.at.localeCompare(ledger[b]!.at));
-    for (const old of ids.slice(0, ids.length - AUTO_TRANSITIONED_MAX)) delete ledger[old];
-  }
-  return { attempted: candidates.length, succeeded, failed };
+  run.prune();
+  return { attempted: candidates.length, ...run.counts };
+}
+
+// The tick's one entry point for automatic transitions: each rule gates
+// itself, so either can be on alone.
+export async function autoTransitionCards(args: Parameters<typeof autoTransitionStartedCards>[0] & Parameters<typeof autoTransitionMergedCards>[0]): Promise<AutoTransitionResult> {
+  const merged = await autoTransitionMergedCards(args);
+  const started = await autoTransitionStartedCards(args);
+  return { attempted: merged.attempted + started.attempted, succeeded: merged.succeeded + started.succeeded, failed: merged.failed + started.failed };
 }

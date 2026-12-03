@@ -129,6 +129,10 @@ export function statusAttention(cs: CardState): { attention: string[]; events: E
 // How long per-card state survives unseen (refresh.ts prunes after this), and
 // so how old a merge can be and still raise merged_not_in_test.
 export const CARD_STATE_RETENTION_DAYS = 90;
+// Recent enough to still be news: a merge for merged_not_in_test, a branch
+// head commit for auto-start (#176). An unknown or unparseable time is not.
+export const withinRetention = (at: string | null | undefined, now: string): boolean =>
+  !!at && Date.parse(now) - Date.parse(at) < CARD_STATE_RETENTION_DAYS * 86_400_000;
 
 export interface ClassifyResult {
   attention: string[];
@@ -150,11 +154,29 @@ export const failureKind = (error: string | undefined): string =>
 
 // State.autoTransitioned key: one ledger entry per (card, merged PR).
 export const autoTransitionId = (key: string, pr: { repo: string; number: number }): string => `${key}@${pr.repo}#${pr.number}`;
+// The auto-start rule's key (#176): one entry per card, ever. A merged-rule
+// id always carries "#", so the two never collide.
+export const autoStartId = (key: string): string => `${key}@start`;
+export const isAutoStartId = (id: string): boolean => id.endsWith('@start');
 
-export function classifyCard({ card, pr, cs, statuses, username, usernames, ignoreAuthors = [], prDegraded = false, postedCommentIds = [], autoTransition, now = new Date().toISOString() }: {
+// auto_start_blocked (#176): devhud's move to In Progress failed (no such
+// transition, or Jira read the card back elsewhere) and the card still sits
+// where that left it: its read-back status, else a To Do status. A skip
+// (a human moved the card first) and a pending read-back raise nothing. The
+// event is the ledger id plus the failure kind, like auto_transition_blocked.
+export function startAttention(card: Pick<Card, 'key' | 'status' | 'statusCategory'>, rec: AutoTransitionRecord | undefined, statuses: JiraStatuses): { attention: string[]; events: Events } {
+  if (!rec || rec.ok || rec.skipped || rec.readBackPending) return { attention: [], events: {} };
+  if (!(rec.to ? sameStatus(card.status, rec.to) : isTodo(card, statuses))) return { attention: [], events: {} };
+  return { attention: ['auto_start_blocked'], events: { auto_start_blocked: { id: `${autoStartId(card.key)}|${failureKind(rec.error)}`, at: rec.at, actor: 'devhud' } } };
+}
+
+export function classifyCard({ card, pr, cs, statuses, username, usernames, ignoreAuthors = [], prDegraded = false, postedCommentIds = [], autoTransition, autoStart, now = new Date().toISOString() }: {
   card: Card; pr: Pr | null; cs: CardState; statuses: JiraStatuses; username: string;
   // This card's State.autoTransitioned entry for its current PR, if any.
   autoTransition?: AutoTransitionRecord;
+  // Its auto-start entry (autoStartId), passed only while
+  // autoTransitionStarted is on.
+  autoStart?: AutoTransitionRecord;
   // All self usernames across identities (#108). When present, a PR comment
   // from any of these logins is treated as "self" and not flagged as new.
   // When absent, only the single `username` is treated as self (legacy path).
@@ -189,9 +211,10 @@ export function classifyCard({ card, pr, cs, statuses, username, usernames, igno
     Object.assign(events, p.events);
     newComments.push(...p.newComments);
   }
-  const st = statusAttention(cs);
-  attention.push(...st.attention);
-  Object.assign(events, st.events);
+  for (const st of [statusAttention(cs), startAttention(card, autoStart, statuses)]) {
+    attention.push(...st.attention);
+    Object.assign(events, st.events);
+  }
 
   // The developer's own latest tracker comment is an implicit watermark
   // alongside the explicit ack: replying is the resolution of "somebody is
@@ -226,7 +249,7 @@ export function classifyCard({ card, pr, cs, statuses, username, usernames, igno
   // Merges older than the card-state retention window never flag: a card
   // whose state was pruned (Done, quiet for 90 days) and then reopened has
   // lost its reachedTestAt, and its months-old merge is not news.
-  const recentMerge = !pr?.mergedAt || Date.parse(now) - Date.parse(pr.mergedAt) < CARD_STATE_RETENTION_DAYS * 86_400_000;
+  const recentMerge = !pr?.mergedAt || withinRetention(pr.mergedAt, now);
   if (pr?.state === 'merged' && recentMerge && isPreTest(card, statuses) && !reachedTestSinceMerge(cs, pr)) {
     raise('merged_not_in_test', { id: `${pr.repo}#${pr.number}`, at: pr.mergedAt, actor: null });
   }

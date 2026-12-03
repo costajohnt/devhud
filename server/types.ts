@@ -108,6 +108,12 @@ export interface Config {
   // degraded refresh, only moves pre-test statuses (isPreTest), and fires at
   // most once per (card, merged PR) — see autoTransitionMergedCards.
   autoTransitionMerged?: boolean;
+  // When true, a card in a To Do-category status whose work has started (an
+  // open linked PR, or a branch naming its key) is moved to In Progress
+  // after each tick (#176). Off by default; requires writeEnabled. Same
+  // gates and read-back as autoTransitionMerged, once per card ever; see
+  // autoTransitionStartedCards.
+  autoTransitionStarted?: boolean;
   // Readiness rules autoTransitionMerged applies before moving a card (#175).
   // loadConfig always fills it; optional so test fixtures can omit it.
   autoTransition?: AutoTransitionConfig;
@@ -524,9 +530,12 @@ export interface AutoTransitionRecord {
   skipped?: boolean;
   // The event (#174): set once a transition was POSTed. from/to are the
   // live status before and the read-back status after; pr is "repo#n".
+  // An auto-start (#176) is keyed `${cardKey}@start` and names what showed
+  // the work started: pr, or branch ("repo:branch").
   from?: string;
   to?: string;
   pr?: string;
+  branch?: string;
   // Readiness writes made for this attempt, e.g. "fix version 1.2".
   wrote?: string[];
   // Hash of the readiness inputs a block was decided on (writeback.ts

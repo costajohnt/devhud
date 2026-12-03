@@ -473,3 +473,20 @@ test('jira.statusOrder passes through when a list of names, and is rejected othe
     expect(() => loadConfig(p)).toThrow(/invalid "jira.statusOrder"/);
   }
 });
+
+test('autoTransitionStarted: off by default, true passes, anything but a boolean is rejected (#176)', () => {
+  const load = (name: string, value: unknown) => {
+    const p = join(dir, `auto-start-${name}.json`);
+    writeFileSync(p, JSON.stringify({
+      jira: { baseUrl: 'https://x.atlassian.net', email: 'a@b.c', apiToken: 't', projectKey: 'PROJ', accountId: 'id' },
+      github: { org: 'o', repos: ['r'], username: 'u' },
+      ...(value === undefined ? {} : { autoTransitionStarted: value }),
+    }));
+    return () => loadConfig(p);
+  };
+  expect(load('default', undefined)().autoTransitionStarted).toBe(false);
+  expect(load('on', true)().autoTransitionStarted).toBe(true);
+  expect(load('off', false)().autoTransitionStarted).toBe(false);
+  expect(load('string', 'false')).toThrow(/invalid "autoTransitionStarted" \("false"\); must be true or false/);
+  expect(load('number', 1)).toThrow(/invalid "autoTransitionStarted"/);
+});

@@ -1,6 +1,6 @@
 import { test, expect, vi, afterEach } from 'vitest';
-import { buildAdfDoc, findTransition, checkWriteGate, performWrite, transitionCard, autoTransitionMergedCards, getIssueStatus, type LiveStatus, updateIssue, appendToAdf, fixVersionFor, qaBlock, planReadiness, QA_BLOCK_MAX, DESCRIPTION_MAX } from './writeback.ts';
-import { classifyCard, failureKind, hasQaInstructions } from './classify.ts';
+import { buildAdfDoc, findTransition, checkWriteGate, performWrite, transitionCard, autoTransitionMergedCards, autoTransitionStartedCards, autoTransitionCards, getIssueStatus, type LiveStatus, updateIssue, appendToAdf, fixVersionFor, qaBlock, planReadiness, QA_BLOCK_MAX, DESCRIPTION_MAX } from './writeback.ts';
+import { CARD_STATE_RETENTION_DAYS, classifyCard, failureKind, hasQaInstructions } from './classify.ts';
 import { adfToText } from './jira.ts';
 import { emptyState, emptySnapshot } from './state.ts';
 import { mkdtempSync, writeFileSync } from 'node:fs';
@@ -654,7 +654,7 @@ test('getIssueStatus reads fields=status and maps statusCategory like jira.ts', 
   const empty = { fixVersions: [], labels: [], description: null };
   expect(await getIssueStatus(cfg, 'PROJ-1')).toEqual({ status: 'Done', statusCategory: 'done', statusChanges: [], ...empty });
   const [url, init] = fetchMock.mock.calls[0]!;
-  expect(String(url)).toBe('https://x.atlassian.net/rest/api/3/issue/PROJ-1?fields=status%2CfixVersions%2Clabels%2Cdescription');
+  expect(String(url)).toBe('https://x.atlassian.net/rest/api/3/issue/PROJ-1?fields=status%2CfixVersions%2Clabels%2Cdescription%2Cassignee');
   expect((init.headers as Record<string, string>).Authorization).toMatch(/^Basic /);
   vi.stubGlobal('fetch', vi.fn(issueOr({ fields: { status: { name: 'Odd', statusCategory: { key: 'weird' } } } })));
   expect(await getIssueStatus(cfg, 'PROJ-1')).toEqual({ status: 'Odd', statusCategory: '', statusChanges: [], ...empty });
@@ -1203,4 +1203,292 @@ test('review r2 item 6: an ack survives a retry that fails the same way with a d
   cs.acks = { auto_transition_blocked: { id: '', at: null } };
   expect(classify(kCard(), kPr(), cs, rec('could not set QA instructions: Jira 500: {"traceId":"b2"}', 'T2'))).not.toContain('auto_transition_blocked');
   expect(classify(kCard(), kPr(), cs, rec('could not set fix version 1.2: Jira 400: no such version', 'T3'))).toContain('auto_transition_blocked');
+});
+
+// --- autoTransitionStartedCards (#176) ---
+
+const startConfig: Config = { ...baseAutoConfig, autoTransitionMerged: false, autoTransitionStarted: true };
+const openRef = (key: string, number = 1): PrRef => ({ ...mergedRef(key, number), state: 'open', isDraft: true });
+// One snapshot item per card, every card To Do (category new) and the
+// user's unless overridden.
+function startState(cards: { key: string; pr?: PrRef; card?: Partial<Card> }[]): State {
+  const state = emptyState();
+  const snap = emptySnapshot();
+  state.lastCards = cards.map(c => lastCard({ key: c.key, status: 'To Do', statusCategory: 'new', ...c.card }));
+  snap.groups.push({ status: 'To Do', items: state.lastCards.map((card, i) => ({
+    key: card.key, summary: '', jiraStatus: card.status, jiraUrl: '', fixVersions: [], attention: [], newComments: [], comments: [],
+    pr: cards[i]!.pr ?? null, createdAt: null, updatedAt: null, daysSinceActivity: null,
+  })) });
+  state.snapshot = snap;
+  return state;
+}
+// Live stub: pre-POST reads `pre` (To Do by default), the read-back `back`.
+const startLive = (pre: Record<string, unknown> = {}, back = 'In Progress') =>
+  vi.fn((_cfg: JiraConfig, _key: string, withChanges = true) =>
+    Promise.resolve((withChanges ? { status: 'To Do', statusCategory: 'new', statusChanges: [], assigneeId: 'id', ...pre } : { status: back, statusCategory: 'indeterminate' }) as LiveStatus));
+// The clock auto-start runs at, and a branch head a week before it.
+const NOW = '2026-07-10T00:00:00.000Z';
+const branches = (...names: string[]) => vi.fn().mockResolvedValue({ branches: names.map(name => ({ repo: 'o/r', name, committedAt: '2026-07-03T00:00:00Z' })), errors: [] });
+const startRun = (state: State, fns: Partial<Parameters<typeof autoTransitionStartedCards>[0]> = {}) =>
+  autoTransitionStartedCards({ state, loadConfigFn: () => startConfig, now: () => NOW, transitionCardFn: vi.fn().mockResolvedValue({ transitionedTo: 'In Progress' }), getIssueStatusFn: startLive(), fetchBranchesFn: branches(), ...fns });
+
+test('autoTransitionStartedCards: an open (draft) linked PR moves a To Do card to In Progress once, read back, no branch query', async () => {
+  const restore = silence();
+  try {
+    const state = startState([{ key: 'PROJ-1', pr: openRef('PROJ-1') }]);
+    const transitionCardFn = vi.fn().mockResolvedValue({ transitionedTo: 'In Progress' });
+    const fetchBranchesFn = branches();
+    expect(await startRun(state, { transitionCardFn, fetchBranchesFn })).toEqual({ attempted: 1, succeeded: 1, failed: 0 });
+    expect(transitionCardFn).toHaveBeenCalledWith(startConfig.jira, 'PROJ-1', 'In Progress');
+    expect(fetchBranchesFn).not.toHaveBeenCalled();
+    expect(state.autoTransitioned).toEqual({ 'PROJ-1@start': { at: NOW, ok: true, from: 'To Do', to: 'In Progress', pr: 'o/r#1' } });
+    // Once only: the next tick (card still To Do in a stale snapshot) does nothing.
+    expect(await startRun(state, { transitionCardFn })).toEqual({ attempted: 0, succeeded: 0, failed: 0 });
+    expect(transitionCardFn).toHaveBeenCalledTimes(1);
+  } finally { restore(); }
+});
+
+test('autoTransitionStartedCards: a branch naming the key starts the card, word-bounded and case-insensitive', async () => {
+  const restore = silence();
+  try {
+    const state = startState([{ key: 'PROJ-1' }, { key: 'PROJ-2' }, { key: 'PROJ-3' }, { key: 'PROJ-4' }]);
+    const transitionCardFn = vi.fn().mockResolvedValue({});
+    // PROJ-12 is not PROJ-1; one branch naming two keys starts both.
+    const fetchBranchesFn = branches('feature/PROJ-12-x', 'proj-1-login', 'PROJ-2_PROJ-3-shared', 'XPROJ-4-y');
+    expect(await startRun(state, { transitionCardFn, fetchBranchesFn })).toEqual({ attempted: 3, succeeded: 3, failed: 0 });
+    expect(fetchBranchesFn).toHaveBeenCalledTimes(1);
+    expect(fetchBranchesFn).toHaveBeenCalledWith(startConfig.github, 'PROJ');
+    expect(transitionCardFn.mock.calls.map(c => c[1])).toEqual(['PROJ-1', 'PROJ-2', 'PROJ-3']);
+    expect(state.autoTransitioned!['PROJ-1@start']).toMatchObject({ ok: true, branch: 'o/r:proj-1-login' });
+    expect(state.autoTransitioned!['PROJ-4@start']).toBeUndefined();
+  } finally { restore(); }
+});
+
+test('autoTransitionStartedCards: gates (flag, writeEnabled, demo, degraded, config read) make no API call at all', async () => {
+  const restore = silence();
+  try {
+    for (const [name, cfg, errors] of [
+      ['flag off', { ...startConfig, autoTransitionStarted: false }, {}],
+      ['flag absent', { ...startConfig, autoTransitionStarted: undefined }, {}],
+      ['writeEnabled off', { ...startConfig, writeEnabled: false }, {}],
+      ['demo', { ...startConfig, demo: true }, {}],
+      ['jira degraded', startConfig, { jira: 'down' }],
+      ['github degraded', startConfig, { github: 'down' }],
+    ] as const) {
+      const state = startState([{ key: 'PROJ-1' }, { key: 'PROJ-2', pr: openRef('PROJ-2') }]);
+      state.snapshot!.errors = { jira: null, github: null, ...errors };
+      const fns = { transitionCardFn: vi.fn(), getIssueStatusFn: vi.fn(), fetchBranchesFn: vi.fn() };
+      expect(await startRun(state, { ...fns, loadConfigFn: () => cfg as Config }), name).toEqual({ attempted: 0, succeeded: 0, failed: 0 });
+      for (const fn of Object.values(fns)) expect(fn, name).not.toHaveBeenCalled();
+    }
+    const fns = { transitionCardFn: vi.fn(), getIssueStatusFn: vi.fn(), fetchBranchesFn: vi.fn() };
+    await startRun(startState([{ key: 'PROJ-1' }]), { ...fns, loadConfigFn: () => { throw new Error('gone'); } });
+    for (const fn of Object.values(fns)) expect(fn).not.toHaveBeenCalled();
+  } finally { restore(); }
+});
+
+test('autoTransitionStartedCards: only the user\'s not-started cards of the project are candidates', async () => {
+  const restore = silence();
+  try {
+    const pr = (key: string) => openRef(key);
+    const state = startState([
+      { key: 'PROJ-1', pr: pr('PROJ-1'), card: { status: 'In Progress', statusCategory: 'indeterminate' } },
+      { key: 'PROJ-2', pr: pr('PROJ-2'), card: { status: 'Blocked', statusCategory: 'new' } },
+      { key: 'PROJ-3', pr: pr('PROJ-3'), card: { status: 'Done', statusCategory: 'done' } },
+      { key: 'PROJ-4', pr: pr('PROJ-4'), card: { assigneeId: 'someone-else' } },
+      { key: 'OTHER-5', pr: pr('OTHER-5') },
+      { key: 'PROJ-6', pr: { ...pr('PROJ-6'), state: 'merged' } },
+      { key: 'PROJ-7', pr: { ...pr('PROJ-7'), state: 'closed' } },
+      { key: 'PROJ-8', pr: pr('PROJ-8'), card: { status: 'Assigned', statusCategory: 'new', assigneeId: 'id' } },
+    ]);
+    const transitionCardFn = vi.fn().mockResolvedValue({});
+    await startRun(state, { transitionCardFn });
+    // A merged or closed PR is not work starting; with no branch either, nothing.
+    expect(transitionCardFn.mock.calls.map(c => c[1])).toEqual(['PROJ-8']);
+  } finally { restore(); }
+});
+
+test('autoTransitionStartedCards: live re-check skips a card a human started, or one that was In Progress before', async () => {
+  const restore = silence();
+  try {
+    for (const [pre, reason] of [
+      [{ status: 'In Progress', statusCategory: 'indeterminate' }, 'status changed: To Do -> In Progress'],
+      [{ status: 'Blocked', statusCategory: 'new' }, 'status changed: To Do -> Blocked'],
+      [{ statusChanges: [{ to: 'In Progress', at: 'A' }, { to: 'To Do', at: 'B' }] }, 'already went to In Progress (A); not moving it again'],
+      [{ statusChanges: [{ to: 'Done', at: 'A' }, { to: 'To Do', at: 'B' }] }, 'already went to Done (A); not moving it again'],
+    ] as const) {
+      const state = startState([{ key: 'PROJ-1', pr: openRef('PROJ-1') }]);
+      const transitionCardFn = vi.fn();
+      expect(await startRun(state, { transitionCardFn, getIssueStatusFn: startLive(pre) })).toEqual({ attempted: 1, succeeded: 0, failed: 0 });
+      expect(transitionCardFn).not.toHaveBeenCalled();
+      expect(state.autoTransitioned!['PROJ-1@start']).toEqual({ at: NOW, ok: false, skipped: true, error: reason });
+    }
+    // New -> Assigned since the snapshot is still not started: it moves.
+    const state = startState([{ key: 'PROJ-1', pr: openRef('PROJ-1') }]);
+    expect(await startRun(state, { getIssueStatusFn: startLive({ status: 'Assigned', statusChanges: [{ to: 'Assigned', at: 'A' }] }) })).toMatchObject({ succeeded: 1 });
+    // A failed live GET posts nothing and records nothing: retried next tick.
+    const retry = startState([{ key: 'PROJ-1', pr: openRef('PROJ-1') }]);
+    const transitionCardFn = vi.fn();
+    await startRun(retry, { transitionCardFn, getIssueStatusFn: vi.fn().mockRejectedValue(new Error('Jira 503')) });
+    expect(transitionCardFn).not.toHaveBeenCalled();
+    expect(retry.autoTransitioned).toEqual({});
+  } finally { restore(); }
+});
+
+test('autoTransitionStartedCards: a failed POST or a read-back elsewhere is recorded once; an unreadable read-back settles next tick', async () => {
+  const restore = silence();
+  try {
+    const failed = startState([{ key: 'PROJ-1', pr: openRef('PROJ-1') }]);
+    expect(await startRun(failed, { transitionCardFn: vi.fn().mockRejectedValue(new Error('no transition to "In Progress" available')) })).toEqual({ attempted: 1, succeeded: 0, failed: 1 });
+    expect(failed.autoTransitioned!['PROJ-1@start']).toEqual({ at: NOW, ok: false, error: 'no transition to "In Progress" available', from: 'To Do', pr: 'o/r#1' });
+
+    const elsewhere = startState([{ key: 'PROJ-1' }]);
+    expect(await startRun(elsewhere, { fetchBranchesFn: branches('PROJ-1'), getIssueStatusFn: startLive({}, 'Selected for Development') })).toMatchObject({ failed: 1 });
+    expect(elsewhere.autoTransitioned!['PROJ-1@start']).toMatchObject({ ok: false, to: 'Selected for Development', branch: 'o/r:PROJ-1', error: 'transitioned, but Jira reads the status back as Selected for Development' });
+
+    const pending = startState([{ key: 'PROJ-1', pr: openRef('PROJ-1') }]);
+    let reads = 0;
+    const getIssueStatusFn = vi.fn((_c: JiraConfig, _k: string, withChanges = true) => {
+      if (!withChanges) return Promise.reject(new Error('Jira 503'));
+      return Promise.resolve({ status: reads++ ? 'In Progress' : 'To Do', statusCategory: 'new', statusChanges: [], assigneeId: 'id' } as LiveStatus);
+    });
+    expect(await startRun(pending, { getIssueStatusFn })).toEqual({ attempted: 1, succeeded: 0, failed: 0 });
+    expect(pending.autoTransitioned!['PROJ-1@start']).toMatchObject({ readBackPending: true });
+    // The merged rule leaves the auto-start pending record alone.
+    await autoRun(pending, rulesConfig(), { getIssueStatusFn });
+    expect(pending.autoTransitioned!['PROJ-1@start']).toMatchObject({ readBackPending: true });
+    expect(await startRun(pending, { getIssueStatusFn })).toEqual({ attempted: 0, succeeded: 1, failed: 0 });
+    expect(pending.autoTransitioned!['PROJ-1@start']).toEqual({ at: NOW, ok: true, from: 'To Do', pr: 'o/r#1', to: 'In Progress' });
+  } finally { restore(); }
+});
+
+test('autoTransitionStartedCards: a failed branch lookup is logged, not thrown; PR-linked cards still move', async () => {
+  const restore = silence();
+  try {
+    const state = startState([{ key: 'PROJ-1' }, { key: 'PROJ-2', pr: openRef('PROJ-2') }]);
+    const fetchBranchesFn = vi.fn().mockResolvedValue({ branches: [], errors: ['o/r: GitHub 500'] });
+    expect(await startRun(state, { fetchBranchesFn })).toEqual({ attempted: 1, succeeded: 1, failed: 0 });
+    expect(state.autoTransitioned!['PROJ-1@start']).toBeUndefined();
+    expect(console.error).toHaveBeenCalledWith('auto-transition: branch lookup failed — o/r: GitHub 500');
+  } finally { restore(); }
+});
+
+test('autoTransitionCards runs both rules, each behind its own flag', async () => {
+  const restore = silence();
+  try {
+    const state = startState([{ key: 'PROJ-1', pr: openRef('PROJ-1') }]);
+    const merged = stateWithMergedCard('PROJ-9');
+    state.snapshot!.groups.push(...merged.snapshot!.groups);
+    const transitionCardFn = vi.fn().mockResolvedValue({});
+    const getIssueStatusFn = vi.fn((_c: JiraConfig, key: string, withChanges = true) => Promise.resolve((key === 'PROJ-9'
+      ? (withChanges ? { ...READY, status: 'In Progress', statusCategory: 'indeterminate' } : { status: 'In Test' })
+      : (withChanges ? { status: 'To Do', statusCategory: 'new', assigneeId: 'id' } : { status: 'In Progress' })) as LiveStatus));
+    const both = { ...startConfig, autoTransitionMerged: true };
+    expect(await autoTransitionCards({ state, loadConfigFn: () => both, now: () => NOW, transitionCardFn, getIssueStatusFn, fetchBranchesFn: branches() }))
+      .toEqual({ attempted: 2, succeeded: 2, failed: 0 });
+    expect(transitionCardFn.mock.calls.map(c => [c[1], c[2]])).toEqual([['PROJ-9', 'In Test'], ['PROJ-1', 'In Progress']]);
+  } finally { restore(); }
+});
+
+test('auto-start outcomes on the board: a quiet trail event on success, an ackable decision on failure, nothing with the flag off', async () => {
+  const { buildSnapshot } = await import('./refresh.ts');
+  const cfg = { ...startConfig, github: { ...baseAutoConfig.github, repos: ['o/r'] } };
+  const card = (status: string, statusCategory: Card['statusCategory']) => lastCard({ status, statusCategory });
+  const view = (state: State, status: string, statusCategory: Card['statusCategory'] = 'new', config: Config = cfg) => {
+    state.snapshot = buildSnapshot({ cards: [card(status, statusCategory)], prs: [], state, config, errors: {} });
+    const item = state.snapshot.groups.flatMap(g => g.items).find(i => i.key === 'PROJ-1')!;
+    return { attention: state.snapshot.needsAttention.filter(e => e.key === 'PROJ-1').map(e => [e.reason, e.title, e.detail]), trail: item.trail?.map(e => e.text) };
+  };
+  const at = new Date(Date.now() - 3_600_000).toISOString();
+
+  const state = emptyState();
+  state.autoTransitioned = { 'PROJ-1@start': { at, ok: true, from: 'To Do', to: 'In Progress', branch: 'o/r:PROJ-1-x' } };
+  expect(view(state, 'In Progress', 'indeterminate')).toEqual({ attention: [], trail: ['devhud moved to In Progress'] });
+
+  state.autoTransitioned = { 'PROJ-1@start': { at, ok: false, error: 'no transition to "In Progress" available; available: Done', from: 'To Do', pr: 'o/r#1' } };
+  expect(view(state, 'To Do').attention).toEqual([['auto_start_blocked', 'PROJ-1 not moved to In Progress: needs a decision', 'no transition to "In Progress" available; available: Done']]);
+  expect(view(state, 'To Do', 'new', { ...cfg, autoTransitionStarted: false }).attention).toEqual([]);
+  // Moot once the card leaves To Do by any hand.
+  expect(view(state, 'In Progress', 'indeterminate').attention).toEqual([]);
+  // A read-back elsewhere asks while the card sits there.
+  state.autoTransitioned = { 'PROJ-1@start': { at, ok: false, error: 'transitioned, but Jira reads the status back as Triage', from: 'To Do', to: 'Triage', pr: 'o/r#1' } };
+  expect(view(state, 'Triage', 'new').attention.map(e => e[0])).toEqual(['auto_start_blocked']);
+  // Acked: stays hidden for this failure.
+  const { applyAction } = await import('./actions.ts');
+  expect(applyAction({ state, config: cfg, type: 'ack', key: 'PROJ-1', reason: 'auto_start_blocked' })).toMatchObject({ ok: true });
+  expect(view(state, 'Triage', 'new').attention).toEqual([]);
+  // Skips and pending read-backs ask for nothing.
+  for (const rec of [{ at, ok: false, skipped: true, error: 'status changed' }, { at, ok: false, readBackPending: true, from: 'To Do' }]) {
+    const s = emptyState();
+    s.autoTransitioned = { 'PROJ-1@start': rec };
+    expect(view(s, 'To Do').attention).toEqual([]);
+  }
+});
+
+// --- #188 review fixes ---
+
+test('auto-start review: a card whose linked PR is merged or closed is never started by that PR\'s leftover branch', async () => {
+  const restore = silence();
+  try {
+    const state = startState([{ key: 'PROJ-6', pr: { ...openRef('PROJ-6'), state: 'merged' } }, { key: 'PROJ-7', pr: { ...openRef('PROJ-7'), state: 'closed' } }]);
+    const transitionCardFn = vi.fn();
+    const fetchBranchesFn = branches('PROJ-6-x', 'PROJ-7-x');
+    expect(await startRun(state, { transitionCardFn, fetchBranchesFn })).toEqual({ attempted: 0, succeeded: 0, failed: 0 });
+    expect(fetchBranchesFn).not.toHaveBeenCalled();
+    expect(transitionCardFn).not.toHaveBeenCalled();
+  } finally { restore(); }
+});
+
+test('auto-start review: a branch whose head commit is older than the card-state window, or undated, is not a start', async () => {
+  const restore = silence();
+  try {
+    const day = 86_400_000;
+    const at = (days: number) => new Date(Date.parse(NOW) - days * day).toISOString();
+    const state = startState([{ key: 'PROJ-1' }, { key: 'PROJ-2' }, { key: 'PROJ-3' }]);
+    const fetchBranchesFn = vi.fn().mockResolvedValue({ errors: [], branches: [
+      { repo: 'o/r', name: 'PROJ-1-old', committedAt: at(CARD_STATE_RETENTION_DAYS + 1) },
+      { repo: 'o/r', name: 'PROJ-2-undated', committedAt: null },
+      { repo: 'o/r', name: 'PROJ-3-recent', committedAt: at(CARD_STATE_RETENTION_DAYS - 1) },
+    ] });
+    const transitionCardFn = vi.fn().mockResolvedValue({});
+    await startRun(state, { transitionCardFn, fetchBranchesFn });
+    expect(transitionCardFn.mock.calls.map(c => c[1])).toEqual(['PROJ-3']);
+  } finally { restore(); }
+});
+
+test('auto-start review: a live answer with no status or no assignee field is retried, not recorded', async () => {
+  const restore = silence();
+  try {
+    for (const pre of [{ status: '' }, { assigneeId: undefined }]) {
+      const state = startState([{ key: 'PROJ-1', pr: openRef('PROJ-1') }]);
+      const transitionCardFn = vi.fn();
+      await startRun(state, { transitionCardFn, getIssueStatusFn: startLive(pre) });
+      expect(transitionCardFn).not.toHaveBeenCalled();
+      expect(state.autoTransitioned).toEqual({});
+    }
+  } finally { restore(); }
+});
+
+test('auto-start review: the live re-check skips a card no longer assigned to the user', async () => {
+  const restore = silence();
+  try {
+    for (const [assigneeId, reason] of [['other', 'assignee changed: other'], [null, 'assignee changed: unassigned']] as const) {
+      const state = startState([{ key: 'PROJ-1', pr: openRef('PROJ-1') }]);
+      const transitionCardFn = vi.fn();
+      await startRun(state, { transitionCardFn, getIssueStatusFn: startLive({ assigneeId }) });
+      expect(transitionCardFn).not.toHaveBeenCalled();
+      expect(state.autoTransitioned!['PROJ-1@start']).toEqual({ at: NOW, ok: false, skipped: true, error: reason });
+    }
+  } finally { restore(); }
+});
+
+test('getIssueStatus reads the assignee: an accountId, null when unassigned, absent when the field is missing', async () => {
+  const cfg: JiraConfig = { baseUrl: 'https://x.atlassian.net', email: 'a@b.c', apiToken: 't', projectKey: 'PROJ', accountId: 'id', statuses: { todo: 'To Do', inTest: 'In Test', done: 'Done' } };
+  const answer = (fields: Record<string, unknown>) => vi.stubGlobal('fetch', vi.fn(() => Promise.resolve({ ok: true, json: () => Promise.resolve({ fields: { status: { name: 'To Do' }, ...fields } }) })));
+  answer({ assignee: { accountId: 'me' } });
+  expect((await getIssueStatus(cfg, 'PROJ-1', false)).assigneeId).toBe('me');
+  answer({ assignee: null });
+  expect((await getIssueStatus(cfg, 'PROJ-1', false)).assigneeId).toBeNull();
+  answer({});
+  expect(await getIssueStatus(cfg, 'PROJ-1', false)).not.toHaveProperty('assigneeId');
 });
