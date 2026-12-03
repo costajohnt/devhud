@@ -182,6 +182,8 @@ The full snapshot returned by `/api/refresh` and (once populated) `/api/data`:
                                     // the event behind each visible reason: id is the ack fingerprint, actor/at say
                                     // who and when (null when unknown)
   flags?: ('missing_qa_instructions' | 'missing_fix_version')[],  // quiet In Test hand-off pills, never an entry
+  trail?: { kind: string, text: string, actor: string | null, at: string }[],
+                                    // recent events, newest first, at most 5 (see below); context only
   newComments: Comment[],           // comments newer than the seen horizon, from others (not self)
   comments: Comment[],              // comment history, last 10 per source, merged newest first
   pr: PrRef | null,
@@ -195,6 +197,8 @@ The full snapshot returned by `/api/refresh` and (once populated) `/api/data`:
 
 - `newComments` is seen-horizon-filtered (only comments after `cardState.lastSeenPr`/`lastSeenJira`, excluding the card owner's own comments) and drives the `attention` flags and the Detail panel's "New Jira Comments" / "New GitHub Comments" sections.
 - `comments` is the last-10-per-source comment history (up to 20 total, merged newest first) regardless of seen status, for the Detail panel's per-source activity disclosures, so you can read context even after acking.
+
+`trail` (#174) is the card's recent events, newest first, capped at 5, for the quiet line under each card ("Kevin approved, 2h ago") and the Detail panel's Recent events. `text` reads on its own; `actor` is who did it, `null` when unknown or when it was you. `kind` is one of `review` (each human reviewer's latest approval or change request), `pr_opened`, `pr_merged`, `pr_closed`, `ci` (the open PR's head passed or failed), `pr_comment` / `jira_comment` (the newest comment per other person; bots, Jira automation and `ignoreAuthors` are left out, and what a reviewer said up to their latest verdict is not repeated as a comment), `status` (the latest Jira status move, "You moved to In Test" when it was you) and `auto_transition` (devhud's own move, from the auto-transition ledger). An event with no usable time is skipped; equal times sort by kind, then text. The trail adds nothing to Needs Attention: an event can be in both. Optional because older snapshots lack it.
 
 `Comment`:
 

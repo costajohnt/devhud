@@ -966,3 +966,67 @@ test('dataAsOf: fresh read time normally, previous read time when a source fell 
   expect(stale.errors.jira).toBeTruthy();
   expect(stale.dataAsOf).toBe(fresh.dataAsOf);
 });
+
+// #174: the card trail, newest first, built from what the refresh holds.
+test('cardTrail: reviews, PR, CI and comments by others, deduped, capped and skipping undated events', () => {
+  const p = pr({
+    createdAt: '2026-07-01T00:00:00Z', ciAt: '2026-07-02T00:00:00Z',
+    reviews: [{ by: 'kevin', state: 'approved', at: '2026-07-05T00:00:00Z' }, { by: 'ana', state: 'changes_requested', at: '2026-07-01T12:00:00Z' }],
+    comments: [
+      // kevin's review body and an inline comment drafted before it: the
+      // review already says them.
+      { author: 'kevin', body: 'lgtm', createdAt: '2026-07-05T00:00:00Z' },
+      { author: 'kevin', body: 'nit', createdAt: '2026-07-04T23:50:00Z' },
+      // ana spoke again after her verdict: her newest comment shows.
+      { author: 'ana', body: 'old', createdAt: '2026-07-03T00:00:00Z' },
+      { author: 'ana', body: 'newer', createdAt: '2026-07-03T12:00:00Z' },
+      { author: 'john', body: 'mine', createdAt: '2026-07-06T00:00:00Z' },
+      { author: 'Copilot', body: 'bot', createdAt: '2026-07-06T00:00:00Z', isBot: true },
+      { author: 'renovate[bot]', body: 'bot', createdAt: '2026-07-06T00:00:00Z' },
+      { author: 'zed', body: 'undated', createdAt: null },
+    ],
+  });
+  const c = card({ comments: [
+    { author: 'Me', authorId: 'me', body: 'mine', createdAt: '2026-07-07T00:00:00Z' },
+    { author: 'Rovo', authorId: 'r', body: 'ignored', createdAt: '2026-07-07T00:00:00Z' },
+    { author: 'Automation for Jira', authorId: 'a', body: 'auto', createdAt: '2026-07-07T00:00:00Z', automation: true },
+  ] });
+  const trail = buildSnapshot({ cards: [c], prs: [p], state: emptyState(), config, errors: {} }).groups[0]!.items[0]!.trail!;
+  expect(trail.map(e => [e.kind, e.text, e.actor])).toEqual([
+    ['review', 'kevin approved', 'kevin'],
+    ['pr_comment', 'ana commented on the PR', 'ana'],
+    ['ci', 'CI passed', null],
+    ['review', 'ana requested changes', 'ana'],
+    ['pr_opened', 'PR opened', null],
+  ]);
+  // Cap: a sixth, newer event pushes the oldest out.
+  c.comments.push({ author: 'Quinn', authorId: 'q', body: 'hi', createdAt: '2026-07-08T00:00:00Z' });
+  const capped = buildSnapshot({ cards: [c], prs: [p], state: emptyState(), config, errors: {} }).groups[0]!.items[0]!.trail!;
+  expect(capped).toHaveLength(5);
+  expect(capped[0]).toEqual({ kind: 'jira_comment', text: 'Quinn commented in Jira', actor: 'Quinn', at: '2026-07-08T00:00:00Z' });
+  expect(capped.at(-1)!.text).toBe('ana requested changes');
+});
+
+test('cardTrail: merged PR and devhud moves; an older enrichment falls back to the deciding review; equal times order stably', () => {
+  const state = emptyState();
+  state.autoTransitioned = {
+    'PROJ-1@o/r#1': { at: '2026-07-03T00:00:00Z', ok: true, from: 'In Progress', to: 'In Test', pr: 'o/r#1' },
+    'PROJ-1@o/r#9': { at: '2026-07-04T00:00:00Z', ok: false, error: 'boom' },
+    'PROJ-2@o/r#1': { at: '2026-07-05T00:00:00Z', ok: true, to: 'In Test' },
+  };
+  const p = pr({ state: 'merged', mergedAt: '2026-07-02T00:00:00Z', ciStatus: 'unknown', reviewState: 'approved', reviewedAt: '2026-07-02T00:00:00Z', reviewedBy: 'kevin' });
+  const trail = buildSnapshot({ cards: [card({ status: 'In Test' })], prs: [p], state, config, errors: {} }).groups[0]!.items[0]!.trail!;
+  expect(trail.map(e => e.text)).toEqual(['devhud moved to In Test', 'PR merged', 'kevin approved', 'PR opened']);
+});
+
+// Review of #185: your own review reads "You", and a review with no login is dropped.
+test('cardTrail: your own review reads as You; a review with no login is skipped', () => {
+  const p = pr({ reviews: [{ by: 'John', state: 'approved', at: '2026-07-06T00:00:00Z' }, { by: '', state: 'approved', at: '2026-07-07T00:00:00Z' }] });
+  const trail = buildSnapshot({ cards: [card()], prs: [p], state: emptyState(), config, errors: {} }).groups[0]!.items[0]!.trail!;
+  expect(trail.map(e => [e.text, e.actor])).toEqual([['You approved', null], ['PR opened', null]]);
+});
+
+test('cardTrail: a card with nothing to say has an empty trail', () => {
+  const p = buildSnapshot({ cards: [card()], prs: [], state: emptyState(), config, errors: {} });
+  expect(p.groups[0]!.items[0]!.trail).toEqual([]);
+});

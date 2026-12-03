@@ -337,14 +337,34 @@ test('the user, Jira automation and devhud\'s own auto-transition never raise, a
   await detect(state, card(), [change()]);
   expect(reasons(state)).toEqual(['P-1:qa_rejected']);
   // The user moves it on: handled, the event goes.
-  await detect(state, card({ status: 'Code Review' }), [change({ id: '2', to: 'Code Review', authorId: 'me' })]);
+  // The trail (#174) shows the move all the same.
+  const latest = () => state.snapshot!.groups[0]!.items[0]!.trail?.[0];
+  expect(latest()).toMatchObject({ kind: 'status', text: 'Quinn moved to In Progress', actor: 'Quinn' });
+  await detect(state, card({ status: 'Code Review' }), [change({ id: '2', to: 'Code Review', authorId: 'me', at: '2026-07-10T01:00:00.000Z' })]);
   expect(reasons(state)).toEqual([]);
-  await detect(state, card({ status: 'Blocked' }), [change({ id: '3', to: 'Blocked', automation: true, author: 'Automation for Jira' })]);
+  expect(latest()).toMatchObject({ kind: 'status', text: 'You moved to Code Review', actor: null });
+  await detect(state, card({ status: 'Blocked' }), [change({ id: '3', to: 'Blocked', automation: true, author: 'Automation for Jira', at: '2026-07-10T02:00:00.000Z' })]);
   expect(reasons(state)).toEqual([]);
+  expect(latest()).toMatchObject({ text: 'Automation for Jira moved to Blocked' });
   // devhud moved it with a token of another account: the ledger says so.
   state.autoTransitioned = { 'P-1@o/r#4': { at: '2026-07-11T00:01:00.000Z', ok: true, from: 'Blocked', to: 'In Test', pr: 'o/r#4' } };
   await detect(state, card({ status: 'In Test' }), [change({ id: '4', to: 'In Test', authorId: 'bot-account', at: '2026-07-11T00:00:30.000Z' })]);
   expect(reasons(state)).toEqual([]);
+  // Once, as devhud's move, not also as the changelog's.
+  expect(state.snapshot!.groups[0]!.items[0]!.trail!.map(e => e.text)).toEqual(['devhud moved to In Test', 'Automation for Jira moved to Blocked']);
+});
+
+// Review of #185: a ledger entry only covers a move to its own target, so
+// QA bouncing the card minutes after devhud moved it is QA's move.
+test('a human move within minutes of devhud\'s transition still raises and leads the trail', async () => {
+  const state = upgraded();
+  await detect(state, card(), []);
+  state.autoTransitioned = { 'P-1@o/r#4': { at: '2026-07-11T00:00:00.000Z', ok: true, from: 'In Progress', to: 'In Test', pr: 'o/r#4' } };
+  const devhud = change({ id: '2', to: 'In Test', authorId: 'me', at: '2026-07-11T00:00:00.000Z' });
+  await detect(state, card({ status: 'In Test' }), [devhud]);
+  await detect(state, card(), [devhud, change({ id: '3', to: 'In Progress', at: '2026-07-11T00:05:00.000Z' })]);
+  expect(reasons(state)).toContain('P-1:qa_rejected');
+  expect(state.snapshot!.groups[0]!.items[0]!.trail!.map(e => e.text).slice(0, 2)).toEqual(['Quinn moved to In Progress', 'devhud moved to In Test']);
 });
 
 test('an unreadable changelog raises nothing and is retried hourly; two moves between refreshes count from the last seen status', async () => {

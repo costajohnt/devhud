@@ -73,6 +73,25 @@ test('bot reviews never count; decidingReview names the newest review behind the
   expect(mapPr(gqlPr({ commits: { nodes: [{ commit: { oid: 'abc123', statusCheckRollup: { state: 'SUCCESS' } } }] } }), 'o/r').headSha).toBe('abc123');
 });
 
+test('mapPr: ciAt is the newest check time on a finished head rollup, unset while pending (#174)', () => {
+  const rollup = (state: string) => ({ state, contexts: { nodes: [
+    { name: 'test', conclusion: 'SUCCESS', completedAt: '2026-01-02T00:00:00Z' },
+    { context: 'legacy', state: 'SUCCESS', createdAt: '2026-01-03T00:00:00Z' },
+    { name: 'lint', conclusion: 'SUCCESS', completedAt: null },
+  ] } });
+  const at = (state: string) => mapPr(gqlPr({ commits: { nodes: [{ commit: { oid: 'a', statusCheckRollup: rollup(state) } }] } }), 'o/r').ciAt;
+  expect(at('SUCCESS')).toBe('2026-01-03T00:00:00Z');
+  expect(at('PENDING')).toBeUndefined();
+  expect(mapPr(gqlPr({ commits: { nodes: [{ commit: { oid: 'a', statusCheckRollup: { state: 'SUCCESS' } } }] } }), 'o/r').ciAt).toBeUndefined();
+  // Review of #185: a failing head is dated by its failed checks only, so
+  // checks that pass or are still pending later don't move "CI failed".
+  const failing = (nodes: object[]) => mapPr(gqlPr({ commits: { nodes: [{ commit: { oid: 'a', statusCheckRollup: { state: 'FAILURE', contexts: { nodes } } } }] } }), 'o/r').ciAt;
+  const lint = { name: 'lint', conclusion: 'FAILURE', completedAt: '2026-07-01T10:00:00Z' };
+  expect(failing([lint, { name: 'e2e', conclusion: null, completedAt: null }, { context: 'legacy', state: 'PENDING', createdAt: '2026-07-01T10:30:00Z' }])).toBe('2026-07-01T10:00:00Z');
+  expect(failing([lint, { name: 'e2e', conclusion: 'SUCCESS', completedAt: '2026-07-01T11:00:00Z' }])).toBe('2026-07-01T10:00:00Z');
+  expect(failing([lint, { context: 'ext', state: 'ERROR', createdAt: '2026-07-01T10:20:00Z' }])).toBe('2026-07-01T10:20:00Z');
+});
+
 // enrichPr and fetchPrs are the network-orchestration functions in this
 // file — jira.ts's fetchJiraCards equivalent orchestration IS covered with
 // a mocked fetch (jira.test.ts); these were not, an asymmetric gap that
@@ -104,6 +123,8 @@ test('enrichPr merges issue comments, review comments, and review bodies into on
     if (u.includes('/pulls/5/reviews')) {
       return Promise.resolve({ ok: true, json: () => Promise.resolve([
         { state: 'APPROVED', user: { login: 'carol' }, submitted_at: '2026-01-03T00:00:00Z', body: 'lgtm' },
+        // No login (a deleted account): no one to name in the trail (review of #185).
+        { state: 'APPROVED', submitted_at: '2026-01-02T12:00:00Z' },
       ]) });
     }
     throw new Error(`unexpected fetch: ${u}`);
@@ -121,6 +142,8 @@ test('enrichPr merges issue comments, review comments, and review bodies into on
   expect(fetchMock.mock.calls.some(([u]) => String(u).includes('check-runs'))).toBe(false);
   expect(fetchMock).toHaveBeenCalledTimes(3);
   expect(result.reviewState).toBe('approved');
+  // Each human reviewer's latest verdict, for the card trail (#174).
+  expect(result.reviews).toEqual([{ by: 'carol', state: 'approved', at: '2026-01-03T00:00:00Z' }]);
   expect(result.enriched).toBe(true);
 });
 

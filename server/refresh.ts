@@ -2,10 +2,10 @@ import { cardState } from './state.ts';
 import { linkPrsToCards, unlinked } from './link.ts';
 import { buildQueue } from './queue.ts';
 import { JIRA_ONLY_REASONS, PR_ACK_REASONS, REASONS, isReason } from './reasons.ts';
-import { CARD_STATE_RETENTION_DAYS, autoTransitionId, prAttention, applyAcks, classifyCard, markReachedTest, isTodo, isDone, isCanceled, isBlocked, isPreTest, isIgnoredAuthor, sameStatus, githubNewComment, jiraNewComment, statusAttention, statusGroups, type ClassifyResult } from './classify.ts';
+import { CARD_STATE_RETENTION_DAYS, autoTransitionId, prAttention, applyAcks, classifyCard, markReachedTest, isTodo, isDone, isCanceled, isBlocked, isPreTest, isIgnoredAuthor, isBotLogin, sameStatus, githubNewComment, jiraNewComment, statusAttention, statusGroups, type ClassifyResult } from './classify.ts';
 import { fetchJiraCards, fetchFiledCards, fetchStatusChanges, doneWatermark } from './jira.ts';
 import { fetchPrs, fetchReviewRequests, enrichPr, isThrottleMessage, resetGithubStats, formatGithubStats } from './github.ts';
-import type { Card, Pr, PrRef, State, Config, Snapshot, Item, ActivityEntry, PrLogEntry, NewComment, FiledCard, FiledMeta, ReviewRequest, DoneCard, QueueEntry } from './types.ts';
+import type { Card, CardState, Pr, PrComment, PrRef, JiraComment, State, Config, Snapshot, Item, ActivityEntry, PrLogEntry, NewComment, FiledCard, FiledMeta, ReviewRequest, DoneCard, QueueEntry, AutoTransitionRecord, TrailEvent } from './types.ts';
 
 const DAY = 86400000;
 
@@ -42,6 +42,68 @@ const itemComments = (card: Card, pr: Pr | null): NewComment[] => {
   const top10 = (cs: NewComment[]) => cs.sort(newestFirst).slice(0, 10);
   return [...top10(fromPr), ...top10(fromJira)].sort(newestFirst);
 };
+
+export const TRAIL_MAX = 5;
+
+// A card's recent events, newest first (#174): reviews, PR lifecycle, the
+// head's CI verdict, the newest comment per other person (bots, automation
+// and ignoreAuthors left out), Jira status moves and devhud's own
+// transitions. Built only from data this refresh already holds; an event
+// with no parseable time is skipped. Context only: nothing here feeds Needs
+// Attention.
+export function cardTrail(card: Card, pr: Pr | null, cs: CardState, ledger: Record<string, AutoTransitionRecord>, config: Config): TrailEvent[] {
+  const out: TrailEvent[] = [];
+  const add = (kind: string, text: string, actor: string | null, at: string | null | undefined) => {
+    if (at && !Number.isNaN(Date.parse(at))) out.push({ kind, text, actor, at });
+  };
+  const ignore = config.ignoreAuthors ?? [];
+  const t = (at: string | null | undefined) => Date.parse(at ?? '') || 0;
+  const reviewedAt = new Map<string, number>();
+  if (pr) {
+    add('pr_opened', 'PR opened', null, pr.createdAt);
+    if (pr.mergedAt) add('pr_merged', 'PR merged', null, pr.mergedAt);
+    else if (pr.state === 'closed') add('pr_closed', 'PR closed', null, pr.closedAt);
+    if (pr.state === 'open' && (pr.ciStatus === 'passing' || pr.ciStatus === 'failing')) {
+      add('ci', pr.ciStatus === 'passing' ? 'CI passed' : 'CI failed', null, pr.ciAt);
+    }
+    // Enrichments from before #174 carry only the deciding review.
+    const reviews = pr.reviews ?? (pr.reviewedAt && pr.reviewedBy && (pr.reviewState === 'approved' || pr.reviewState === 'changes_requested')
+      ? [{ by: pr.reviewedBy, state: pr.reviewState, at: pr.reviewedAt }] : []);
+    const self = new Set((config.github.usernames ?? [config.github.username]).map(u => u.toLowerCase()));
+    for (const r of reviews) {
+      if (!r.by) continue;
+      const mine = self.has(r.by.toLowerCase());
+      add('review', `${mine ? 'You' : r.by} ${r.state === 'approved' ? 'approved' : 'requested changes'}`, mine ? null : r.by, r.at);
+      reviewedAt.set(r.by.toLowerCase(), Math.max(reviewedAt.get(r.by.toLowerCase()) ?? 0, t(r.at)));
+    }
+    const newest = new Map<string, PrComment>();
+    for (const c of pr.comments ?? []) {
+      if (!c.author || self.has(c.author.toLowerCase()) || c.isBot || isBotLogin(c.author) || isIgnoredAuthor(c.author, ignore)) continue;
+      const prev = newest.get(c.author);
+      if (!prev || t(c.createdAt) > t(prev.createdAt)) newest.set(c.author, c);
+    }
+    // A review's body and inline comments are comments too: a reviewer's
+    // verdict stands for everything they said up to it.
+    for (const c of newest.values()) {
+      if (t(c.createdAt) > (reviewedAt.get(c.author.toLowerCase()) ?? 0)) add('pr_comment', `${c.author} commented on the PR`, c.author, c.createdAt);
+    }
+  }
+  const jira = new Map<string, JiraComment>();
+  for (const c of card.comments ?? []) {
+    const who = c.author || c.authorId || '';
+    if (!who || c.authorId === card.myAccountId || c.automation || isIgnoredAuthor(c.author, ignore)) continue;
+    const prev = jira.get(who);
+    if (!prev || t(c.createdAt) > t(prev.createdAt)) jira.set(who, c);
+  }
+  for (const [who, c] of jira) add('jira_comment', `${who} commented in Jira`, who, c.createdAt);
+  // A status event from before lastMove existed stands in for it.
+  const move = cs.lastMove ?? (cs.statusEvent?.at ? { at: cs.statusEvent.at, actor: cs.statusEvent.actor, to: cs.statusEvent.to, self: false } : undefined);
+  if (move) add('status', move.self ? `You moved to ${move.to}` : move.actor ? `${move.actor} moved to ${move.to}` : `Moved to ${move.to}`, move.self ? null : move.actor, move.at);
+  for (const [id, r] of Object.entries(ledger)) {
+    if (id.startsWith(`${card.key}@`) && r.ok && r.to) add('auto_transition', `devhud moved to ${r.to}`, 'devhud', r.at);
+  }
+  return out.sort((a, b) => t(b.at) - t(a.at) || a.kind.localeCompare(b.kind) || a.text.localeCompare(b.text)).slice(0, TRAIL_MAX);
+}
 
 // Upsert every fetched PR into the lifecycle log, keyed by "org/repo#num".
 // Runs on every refresh (real and demo) so prLog always reflects the latest
@@ -174,7 +236,8 @@ function classifyCards({ cards, linked, state, config, degraded }: {
     return {
       key: card.key, summary: card.summary, jiraStatus: card.status, jiraUrl: card.url,
       fixVersions: card.fixVersions ?? [],
-      attention, events, flags, newComments, comments: itemComments(card, pr), pr: prView(pr),
+      attention, events, flags, trail: cardTrail(card, pr, cardState(state, card.key), state.autoTransitioned ?? {}, config),
+      newComments, comments: itemComments(card, pr), pr: prView(pr),
       createdAt: card.createdAt, updatedAt: card.updatedAt,
       daysSinceActivity: lastTs ? Math.max(0, Math.floor((Date.now() - Date.parse(lastTs)) / DAY)) : null,
     };
@@ -641,7 +704,11 @@ export async function detectStatusChanges(config: Config, state: State, cards: C
     // Auto-transition POSTs with the configured Jira credentials, normally
     // the user's own account; the ledger covers a token of another account.
     const byDevhud = !!last && Object.entries(state.autoTransitioned ?? {}).some(([id, r]) =>
-      id.startsWith(`${card.key}@`) && r.from !== undefined && Math.abs(Date.parse(r.at) - Date.parse(last.at)) < 10 * 60_000);
+      id.startsWith(`${card.key}@`) && r.from !== undefined && sameStatus(last.to, r.to ?? '') && Math.abs(Date.parse(r.at) - Date.parse(last.at)) < 10 * 60_000);
+    // The trail (#174) records every move but devhud's (the ledger has those).
+    if (last && sameStatus(last.to, card.status) && !byDevhud) {
+      cs.lastMove = { at: last.at, actor: last.author || null, to: card.status, ...(last.authorId && last.authorId === accountId ? { self: true } : {}) };
+    }
     // A newest move that doesn't land on the current status (a renamed
     // status, a changelog not yet written) has no known actor: no raise.
     if (!last || !last.authorId || !sameStatus(last.to, card.status) || last.authorId === accountId || last.automation || isIgnoredAuthor(last.author, config.ignoreAuthors ?? []) || byDevhud) {
@@ -757,6 +824,7 @@ async function enrichChanged(candidates: Pr[], previous: Map<string, Pr>, config
     const noReviewEvent = (last.reviewState === 'changes_requested' || last.reviewState === 'approved') && !last.reviewedAt;
     if (enrichmentUnconfirmed(last) || noReviewEvent) { toEnrich.push(p); continue; }
     p.comments = last.comments;
+    if (last.reviews) p.reviews = last.reviews;
     if (p.reviewState !== 'review_required') copyReview(p, last);
     p.enriched = true;
     p.enrichedAt = last.enrichedAt;
@@ -797,6 +865,7 @@ async function enrichChanged(candidates: Pr[], previous: Map<string, Pr>, config
     const fallback = previous.get(`${pr.repo}#${pr.number}`);
     if (!fallback) return;
     pr.comments = fallback.comments;
+    if (fallback.reviews) pr.reviews = fallback.reviews;
     if (pr.reviewState !== 'review_required') copyReview(pr, fallback);
     if (fallback.enriched) pr.enriched = true; else delete pr.enriched;
     if (fallback.enrichedAt) pr.enrichedAt = fallback.enrichedAt; else delete pr.enrichedAt;
