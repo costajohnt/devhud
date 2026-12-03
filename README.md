@@ -4,17 +4,17 @@ A heads-up display for your in-flight work across Jira and GitHub. It watches yo
 
 Runs locally: a Node server (port 3010 by default) serves a Preact SPA, plus a CLI and an MCP server so an agent can work the same list.
 
-![Needs Attention (shown under its earlier name, TODO): ranked entries with priority badges, each naming the card, what happened, how long it has waited, and Open/Done buttons.](docs/images/todo.jpg)
+![Needs Attention: ranked entries with P1 to P6 badges, each naming the card, what happened, how long it has waited, and Open/Done buttons.](docs/images/needs-attention.jpg)
 
 See [docs/API.md](docs/API.md) for the full HTTP API reference and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the module map, data flow, and design decisions.
 
-![Board view: cards grouped into buckets from Needs Attention through In QA, with stat cards for each bucket plus Backlog and Done totals.](docs/images/board.jpg)
+![Board view: cards grouped by Jira status (To Do, Assigned, In Progress, In Review, In Test), cards that need you tinted with a red dot, each showing its fix version, PR badge and latest event.](docs/images/board.jpg)
 
 The board groups cards by their Jira status, in workflow order, with filters for status and repo and a search box above the list. Done cards sit in a collapsed section at the bottom.
 
-![Detail panel: a selected card showing its Jira status, CI status, review state, days since activity, and creation date.](docs/images/detail.jpg)
+![Detail panel: a selected card showing its Jira status, fix version, CI status, review state, recent events, and unread Jira and GitHub comments.](docs/images/detail.jpg)
 
-Clicking a card opens its detail panel with Jira status, CI/review state, and comment history.
+Clicking a card opens its detail panel with Jira status, CI/review state, recent events, and comment history.
 
 ![Charts and activity: a monthly PR activity line chart, a top-repos stacked bar chart, and a Recent Activity feed grouped by Merged, Closed, and Comments.](docs/images/charts.jpg)
 
