@@ -1,6 +1,6 @@
 {
   "name": "devhud",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "A heads-up display for in-flight Jira and GitHub work: a ranked Needs Attention list of everything that needs you",
   "license": "MIT",
   "author": "John Costa <costajohnt@gmail.com>",
