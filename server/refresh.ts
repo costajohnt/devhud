@@ -69,11 +69,13 @@ export function cardTrail(card: Card, pr: Pr | null, cs: CardState, ledger: Reco
     // Enrichments from before #174 carry only the deciding review.
     const reviews = pr.reviews ?? (pr.reviewedAt && pr.reviewedBy && (pr.reviewState === 'approved' || pr.reviewState === 'changes_requested')
       ? [{ by: pr.reviewedBy, state: pr.reviewState, at: pr.reviewedAt }] : []);
+    const self = new Set((config.github.usernames ?? [config.github.username]).map(u => u.toLowerCase()));
     for (const r of reviews) {
-      add('review', `${r.by} ${r.state === 'approved' ? 'approved' : 'requested changes'}`, r.by, r.at);
+      if (!r.by) continue;
+      const mine = self.has(r.by.toLowerCase());
+      add('review', `${mine ? 'You' : r.by} ${r.state === 'approved' ? 'approved' : 'requested changes'}`, mine ? null : r.by, r.at);
       reviewedAt.set(r.by.toLowerCase(), Math.max(reviewedAt.get(r.by.toLowerCase()) ?? 0, t(r.at)));
     }
-    const self = new Set((config.github.usernames ?? [config.github.username]).map(u => u.toLowerCase()));
     const newest = new Map<string, PrComment>();
     for (const c of pr.comments ?? []) {
       if (!c.author || self.has(c.author.toLowerCase()) || c.isBot || isBotLogin(c.author) || isIgnoredAuthor(c.author, ignore)) continue;
@@ -702,7 +704,7 @@ export async function detectStatusChanges(config: Config, state: State, cards: C
     // Auto-transition POSTs with the configured Jira credentials, normally
     // the user's own account; the ledger covers a token of another account.
     const byDevhud = !!last && Object.entries(state.autoTransitioned ?? {}).some(([id, r]) =>
-      id.startsWith(`${card.key}@`) && r.from !== undefined && Math.abs(Date.parse(r.at) - Date.parse(last.at)) < 10 * 60_000);
+      id.startsWith(`${card.key}@`) && r.from !== undefined && sameStatus(last.to, r.to ?? '') && Math.abs(Date.parse(r.at) - Date.parse(last.at)) < 10 * 60_000);
     // The trail (#174) records every move but devhud's (the ledger has those).
     if (last && sameStatus(last.to, card.status) && !byDevhud) {
       cs.lastMove = { at: last.at, actor: last.author || null, to: card.status, ...(last.authorId && last.authorId === accountId ? { self: true } : {}) };

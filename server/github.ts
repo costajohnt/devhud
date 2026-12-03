@@ -59,6 +59,9 @@ export function ciFromRollup(state: string | null | undefined): CiStatus {
 }
 
 const FAILED = ['FAILURE', 'ERROR', 'TIMED_OUT', 'STARTUP_FAILURE'];
+// A failed check for the trail's "CI failed" time: FAILED plus the
+// conclusions that also turn a rollup red.
+const TRAIL_FAILED = [...FAILED, 'CANCELLED', 'ACTION_REQUIRED'];
 
 // Names of the failed checks in a rollup; undefined when the rollup (or its
 // contexts) did not come back, which is not the same as "nothing failed".
@@ -137,9 +140,15 @@ export function mapPr(node: GqlPr, repo: string): Pr {
   const rollup = headRollup?.state;
   const ciStatus = state === 'open' ? ciFromRollup(rollup) : 'unknown';
   const verdict = ciStatus === 'failing' ? ciBaseVerdict(headRollup, node.baseRef?.target?.statusCheckRollup) : null;
-  // When the verdict landed: the newest check time on the head (#174 trail).
+  // When the verdict landed (#174 trail): the newest failed check's time on
+  // a failing head, the newest finished check's on a passing one, so checks
+  // still running or passing later don't move "CI failed" forward.
+  const counts = (c: GqlCheck | null): boolean => {
+    const result = (c?.conclusion ?? c?.state ?? '').toUpperCase();
+    return ciStatus === 'failing' ? TRAIL_FAILED.includes(result) : !!result && !['PENDING', 'EXPECTED'].includes(result);
+  };
   const ciAt = ciStatus === 'passing' || ciStatus === 'failing'
-    ? (headRollup?.contexts?.nodes ?? []).map(c => c?.completedAt ?? c?.createdAt ?? '').sort().at(-1) || undefined
+    ? (headRollup?.contexts?.nodes ?? []).filter(counts).map(c => c?.completedAt ?? c?.createdAt ?? '').sort().at(-1) || undefined
     : undefined;
   return {
     repo,
@@ -619,7 +628,7 @@ export async function enrichPr(pr: Pr, cfg: GithubConfig): Promise<Pr> {
   delete pr.reviewedAt;
   delete pr.reviewedBy;
   if (decided) Object.assign(pr, decided);
-  pr.reviews = latestReviews(reviews).flatMap(r => r.submitted_at
+  pr.reviews = latestReviews(reviews).flatMap(r => r.submitted_at && r.user?.login
     ? [{ by: r.user?.login ?? '', state: r.state === 'APPROVED' ? 'approved' as const : 'changes_requested' as const, at: r.submitted_at }] : []);
   pr.enriched = true;
   pr.enrichedAt = new Date().toISOString();

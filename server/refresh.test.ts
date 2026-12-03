@@ -1019,6 +1019,13 @@ test('cardTrail: merged PR and devhud moves; an older enrichment falls back to t
   expect(trail.map(e => e.text)).toEqual(['devhud moved to In Test', 'PR merged', 'kevin approved', 'PR opened']);
 });
 
+// Review of #185: your own review reads "You", and a review with no login is dropped.
+test('cardTrail: your own review reads as You; a review with no login is skipped', () => {
+  const p = pr({ reviews: [{ by: 'John', state: 'approved', at: '2026-07-06T00:00:00Z' }, { by: '', state: 'approved', at: '2026-07-07T00:00:00Z' }] });
+  const trail = buildSnapshot({ cards: [card()], prs: [p], state: emptyState(), config, errors: {} }).groups[0]!.items[0]!.trail!;
+  expect(trail.map(e => [e.text, e.actor])).toEqual([['You approved', null], ['PR opened', null]]);
+});
+
 test('cardTrail: a card with nothing to say has an empty trail', () => {
   const p = buildSnapshot({ cards: [card()], prs: [], state: emptyState(), config, errors: {} });
   expect(p.groups[0]!.items[0]!.trail).toEqual([]);

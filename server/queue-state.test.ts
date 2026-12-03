@@ -354,6 +354,19 @@ test('the user, Jira automation and devhud\'s own auto-transition never raise, a
   expect(state.snapshot!.groups[0]!.items[0]!.trail!.map(e => e.text)).toEqual(['devhud moved to In Test', 'Automation for Jira moved to Blocked']);
 });
 
+// Review of #185: a ledger entry only covers a move to its own target, so
+// QA bouncing the card minutes after devhud moved it is QA's move.
+test('a human move within minutes of devhud\'s transition still raises and leads the trail', async () => {
+  const state = upgraded();
+  await detect(state, card(), []);
+  state.autoTransitioned = { 'P-1@o/r#4': { at: '2026-07-11T00:00:00.000Z', ok: true, from: 'In Progress', to: 'In Test', pr: 'o/r#4' } };
+  const devhud = change({ id: '2', to: 'In Test', authorId: 'me', at: '2026-07-11T00:00:00.000Z' });
+  await detect(state, card({ status: 'In Test' }), [devhud]);
+  await detect(state, card(), [devhud, change({ id: '3', to: 'In Progress', at: '2026-07-11T00:05:00.000Z' })]);
+  expect(reasons(state)).toContain('P-1:qa_rejected');
+  expect(state.snapshot!.groups[0]!.items[0]!.trail!.map(e => e.text).slice(0, 2)).toEqual(['Quinn moved to In Progress', 'devhud moved to In Test']);
+});
+
 test('an unreadable changelog raises nothing and is retried hourly; two moves between refreshes count from the last seen status', async () => {
   const state = upgraded();
   const t0 = Date.parse('2026-07-20T00:00:00Z');

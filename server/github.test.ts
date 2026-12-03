@@ -83,6 +83,13 @@ test('mapPr: ciAt is the newest check time on a finished head rollup, unset whil
   expect(at('SUCCESS')).toBe('2026-01-03T00:00:00Z');
   expect(at('PENDING')).toBeUndefined();
   expect(mapPr(gqlPr({ commits: { nodes: [{ commit: { oid: 'a', statusCheckRollup: { state: 'SUCCESS' } } }] } }), 'o/r').ciAt).toBeUndefined();
+  // Review of #185: a failing head is dated by its failed checks only, so
+  // checks that pass or are still pending later don't move "CI failed".
+  const failing = (nodes: object[]) => mapPr(gqlPr({ commits: { nodes: [{ commit: { oid: 'a', statusCheckRollup: { state: 'FAILURE', contexts: { nodes } } } }] } }), 'o/r').ciAt;
+  const lint = { name: 'lint', conclusion: 'FAILURE', completedAt: '2026-07-01T10:00:00Z' };
+  expect(failing([lint, { name: 'e2e', conclusion: null, completedAt: null }, { context: 'legacy', state: 'PENDING', createdAt: '2026-07-01T10:30:00Z' }])).toBe('2026-07-01T10:00:00Z');
+  expect(failing([lint, { name: 'e2e', conclusion: 'SUCCESS', completedAt: '2026-07-01T11:00:00Z' }])).toBe('2026-07-01T10:00:00Z');
+  expect(failing([lint, { context: 'ext', state: 'ERROR', createdAt: '2026-07-01T10:20:00Z' }])).toBe('2026-07-01T10:20:00Z');
 });
 
 // enrichPr and fetchPrs are the network-orchestration functions in this
@@ -116,6 +123,8 @@ test('enrichPr merges issue comments, review comments, and review bodies into on
     if (u.includes('/pulls/5/reviews')) {
       return Promise.resolve({ ok: true, json: () => Promise.resolve([
         { state: 'APPROVED', user: { login: 'carol' }, submitted_at: '2026-01-03T00:00:00Z', body: 'lgtm' },
+        // No login (a deleted account): no one to name in the trail (review of #185).
+        { state: 'APPROVED', submitted_at: '2026-01-02T12:00:00Z' },
       ]) });
     }
     throw new Error(`unexpected fetch: ${u}`);
