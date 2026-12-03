@@ -904,7 +904,21 @@ a:hover {
   flex-shrink: 0;
 }
 
-/* === TODO queue === */
+/* A card with an entry in Needs Attention: marked where it sits in its
+   status group (#172). The left edge stays free for the selection bar. */
+.pr-row--attention:not(.pr-row--selected) {
+  background: var(--red-dim);
+}
+
+.attention-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--red);
+  flex-shrink: 0;
+}
+
+/* === Needs Attention === */
 
 .queue-list {
   list-style: none;

@@ -23,10 +23,11 @@ const HELP = `devhud — Jira/GitHub board CLI
 
 Usage:
   devhud init [--force] [--from-env]   Setup: writes config.json (--from-env: answers from DEVHUD_INIT_* vars)
-  devhud todo [--json]                 Show the prioritized TODO queue
+  devhud attention [--json]            Show Needs Attention: what needs you, ranked
+                                       (devhud todo is a deprecated alias)
   devhud status [--json]               Show the board snapshot
   devhud refresh [--json]              Refresh from Jira/GitHub (or demo data), then show it
-  devhud ack <KEY> [reason] [--json]   Acknowledge a card's attention flags, or one TODO entry
+  devhud ack <KEY> [reason] [--json]   Acknowledge a card's attention flags, or one Needs Attention entry
                                        PR-only entries take the PR ref and a reason:
                                        devhud ack owner/repo#12 review_requested
   devhud transition <KEY> <status...> [--json]  Transition a Jira card to a workflow status
@@ -66,15 +67,16 @@ export function formatStatus(payload: Snapshot): string {
   return lines.join('\n');
 }
 
-const PRIORITY_LABEL = { 1: 'P1', 2: 'P2', 3: 'P3' } as const;
+// A pre-#172 server (still running through an upgrade) sends only `queue`.
+export const needsAttentionOf = (payload: Snapshot) => payload.needsAttention ?? payload.queue ?? [];
 
 export function formatQueue(payload: Snapshot): string {
   if (!payload.updatedAt) return 'No data yet — run `devhud refresh` to fetch a snapshot.';
-  const q = payload.queue ?? [];
+  const q = needsAttentionOf(payload);
   if (!q.length) return 'Nothing needs you right now.';
-  const lines = [`TODO (${q.length}):`];
+  const lines = [`Needs Attention (${q.length}):`];
   for (const e of q) {
-    lines.push(`  ${PRIORITY_LABEL[e.priority]}  ${e.key}  ${e.title}`);
+    lines.push(`  P${e.priority}  ${e.key}  ${e.title}`);
     lines.push(`      ${e.url}   (devhud ack ${e.key} ${e.reason})`);
   }
   return lines.join('\n');
@@ -219,11 +221,13 @@ export async function run(argv: string[], { config, statePath, configPath, probe
     return { code: 0, out, err };
   }
 
-  if (cmd === 'todo') {
+  if (cmd === 'attention' || cmd === 'todo') {
+    // `todo` is the pre-#172 name, kept for one release.
+    const note = cmd === 'todo' ? [err, 'devhud todo is deprecated; use devhud attention'].join('\n') : err;
     const result = await opSnapshot(ctx);
-    if ('error' in result) return { code: 1, out: '', err: [err, result.error].join('\n') };
-    const out = values.json ? JSON.stringify(result.queue ?? []) : formatQueue(result);
-    return { code: 0, out, err };
+    if ('error' in result) return { code: 1, out: '', err: [note, result.error].join('\n') };
+    const out = values.json ? JSON.stringify(needsAttentionOf(result)) : formatQueue(result);
+    return { code: 0, out, err: note };
   }
 
   if (cmd === 'ack') {

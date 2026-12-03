@@ -1,6 +1,6 @@
 import { test, expect } from 'vitest';
 import { classifyCard, isTodo, isDone, isCanceled, isBlocked, isInReview, sameStatus, primaryStatus, isPreTest, statusGroups, DEFAULT_STATUS_ORDER, NO_STATUS } from './classify.ts';
-import type { Card, Pr, CardState, JiraStatuses, Item } from './types.ts';
+import type { Ack, Card, Pr, CardState, JiraStatuses, Item } from './types.ts';
 
 const statuses: JiraStatuses = { todo: 'To Do', inTest: 'In Test', done: 'Done', canceled: 'Canceled' };
 const base = { username: 'john', statuses };
@@ -98,108 +98,149 @@ test('comments from ignored authors (John/Rovo) raise no attention', () => {
   expect(r2.attention).not.toContain('new_pr_comments');
 });
 
-test('acked state-based reason stays muted while true, re-triggers after clearing and recurring', () => {
+// Event-scoped acks (#172): an ack holds for the event it was taken at and
+// a newer event raises the reason again.
+test('an ack holds while the event is unchanged and a newer event re-raises', () => {
+  const red = (headSha: string) => pr({ ciStatus: 'failing', headSha });
+  const c = cs({ acks: { ci_failing: { id: 'sha1', at: null } } });
+  // Identical re-fetch: still hidden.
+  expect(classifyCard({ ...base, card: card(), pr: red('sha1'), cs: c }).attention).toEqual([]);
+  // CI re-run on the same head goes pending (reason clears) and fails again:
+  // the same event, still hidden.
+  classifyCard({ ...base, card: card(), pr: pr({ ciStatus: 'pending', headSha: 'sha1' }), cs: c });
+  expect(c.acks).toEqual({ ci_failing: { id: 'sha1', at: null } });
+  expect(classifyCard({ ...base, card: card(), pr: red('sha1'), cs: c }).attention).toEqual([]);
+  // A new push fails: a new event.
+  const r = classifyCard({ ...base, card: card(), pr: red('sha2'), cs: c });
+  expect(r.attention).toEqual(['ci_failing']);
+  expect(r.events.ci_failing!.id).toBe('sha2');
+  expect(c.acks).toBeNull();
+});
+
+test('review-scoped acks: the reviewer\'s new verdict re-raises, the user\'s push does not', () => {
+  const asked = (reviewedAt: string, headSha: string) => pr({ reviewState: 'changes_requested', reviewedAt, reviewedBy: 'amy', headSha });
+  const c = cs({ acks: { changes_requested: { id: 'amy@2026-07-02T00:00:00Z', at: null } } });
+  expect(classifyCard({ ...base, card: card(), pr: asked('2026-07-02T00:00:00Z', 'pushed'), cs: c }).attention).toEqual([]);
+  const r = classifyCard({ ...base, card: card(), pr: asked('2026-07-03T00:00:00Z', 'pushed'), cs: c });
+  expect(r.attention).toEqual(['changes_requested']);
+  expect(r.events.changes_requested).toEqual({ id: 'amy@2026-07-03T00:00:00Z', at: '2026-07-03T00:00:00Z', actor: 'amy' });
+});
+
+// #184 review: the deciding review moves back to an older one when the
+// newest change-requesting reviewer approves. That is old news, not a new
+// change request.
+test('an ack is not re-raised by an older event the fingerprint falls back to', () => {
+  const asked = (by: string, at: string) => pr({ reviewState: 'changes_requested', reviewedBy: by, reviewedAt: at });
+  const c = cs();
+  // alice asked at t1, bob at t2: bob's is the deciding review. Acked.
+  const shown = classifyCard({ ...base, card: card(), pr: asked('bob', '2026-07-01T02:00:00Z'), cs: c });
+  c.acks = { changes_requested: { id: shown.events.changes_requested!.id, at: shown.events.changes_requested!.at } };
+  // bob approves at t3; alice's t1 request decides again: still hidden.
+  expect(classifyCard({ ...base, card: card(), pr: asked('alice', '2026-07-01T01:00:00Z'), cs: c }).attention).toEqual([]);
+  expect(c.acks.changes_requested!.id).toBe('bob@2026-07-01T02:00:00Z');
+  // alice asks again at t4: news.
+  expect(classifyCard({ ...base, card: card(), pr: asked('alice', '2026-07-01T04:00:00Z'), cs: c }).attention).toEqual(['changes_requested']);
+});
+
+// #184 review: an ack with no event id (a pre-#172 ack, or an ack of a row
+// enriched before reviews had times) used to adopt the next genuinely new
+// review. It records the data horizon and adopts only events from before it.
+test('an empty-id ack adopts only events not newer than its time', () => {
+  const asked = (by: string, at: string) => pr({ reviewState: 'changes_requested', reviewedBy: by, reviewedAt: at });
+  const old = cs({ acks: { changes_requested: { id: '', at: '2026-07-01T12:00:00Z' } } });
+  expect(classifyCard({ ...base, card: card(), pr: asked('bob', '2026-07-01T02:00:00Z'), cs: old }).attention).toEqual([]);
+  expect(old.acks).toEqual({ changes_requested: { id: 'bob@2026-07-01T02:00:00Z', at: '2026-07-01T12:00:00Z' } });
+  const fresh = cs({ acks: { changes_requested: { id: '', at: '2026-07-01T12:00:00Z' } } });
+  // Still unknown on the next refresh: hidden, unchanged.
+  expect(classifyCard({ ...base, card: card(), pr: pr({ reviewState: 'changes_requested' }), cs: fresh }).attention).toEqual([]);
+  expect(classifyCard({ ...base, card: card(), pr: asked('carol', '2026-07-02T00:00:00Z'), cs: fresh }).attention).toEqual(['changes_requested']);
+});
+
+// A pre-#172 ack loads as '' (state.ts): it adopts the event current on the
+// next healthy refresh, so an upgrade resurrects nothing, and is forgotten
+// once the reason clears, as the old acks were.
+test('an empty-id ack adopts the current event, and is dropped once the reason clears', () => {
   const m = pr({ state: 'merged' });
-  const c = cs({ ackedReasons: ['merged_not_in_test'] });
-  const r = classifyCard({ ...base, card: card(), pr: m, cs: c });
-  expect(r.attention).toEqual([]);
-  // reason clears (no merged PR any more) -> the ack is forgotten
-  classifyCard({ ...base, card: card(), pr: null, cs: c });
-  expect(c.ackedReasons).toBeNull();
-  // recurrence is a new event -> re-triggers
-  expect(classifyCard({ ...base, card: card(), pr: m, cs: c }).attention).toEqual(['merged_not_in_test']);
+  const c = cs({ acks: { merged_not_in_test: { id: '', at: null } } });
+  expect(classifyCard({ ...base, card: card(), pr: m, cs: c }).attention).toEqual([]);
+  expect(c.acks).toEqual({ merged_not_in_test: { id: 'o/r#1', at: null } });
+  const legacy = cs({ acks: { ci_failing: { id: '', at: null } } });
+  classifyCard({ ...base, card: card(), pr: null, cs: legacy });
+  expect(legacy.acks).toBeNull();
 });
 
 test('new comment still surfaces while a state-based reason is acked', () => {
   const m = pr({ state: 'merged', comments: [{ author: 'reviewer', body: 'x', createdAt: '2026-07-02T00:00:00Z' }] });
-  const r = classifyCard({ ...base, card: card(), pr: m, cs: cs({ ackedReasons: ['merged_not_in_test'] }) });
+  const r = classifyCard({ ...base, card: card(), pr: m, cs: cs({ acks: { merged_not_in_test: { id: 'o/r#1', at: null } } }) });
   expect(r.attention).toEqual(['new_pr_comments']);
+  expect(r.events.new_pr_comments).toEqual({ id: '2026-07-02T00:00:00Z', at: '2026-07-02T00:00:00Z', actor: 'reviewer' });
 });
 
-test('degraded PR data mutes acked reasons without pruning them', () => {
-  const c = cs({ ackedReasons: ['ci_failing'] });
+test('degraded PR data mutes acked reasons without rewriting them', () => {
+  const c = cs({ acks: { ci_failing: { id: 'sha1', at: null }, ready_to_merge: { id: '', at: null } } });
   // GitHub down, no last-known-good: pr is null, so ci_failing is absent this
   // refresh — the ack must survive rather than be mistaken for "cleared".
   classifyCard({ ...base, card: card(), pr: null, cs: c, prDegraded: true });
-  expect(c.ackedReasons).toEqual(['ci_failing']);
-  // healthy refresh, CI still failing: still muted
-  const r2 = classifyCard({ ...base, card: card(), pr: pr({ ciStatus: 'failing' }), cs: c });
-  expect(r2.attention).toEqual([]);
-  expect(c.ackedReasons).toEqual(['ci_failing']);
+  expect(c.acks).toEqual({ ci_failing: { id: 'sha1', at: null }, ready_to_merge: { id: '', at: null } });
+  // Stale data with a different head must not re-raise or adopt either.
+  expect(classifyCard({ ...base, card: card(), pr: pr({ ciStatus: 'failing', headSha: 'other' }), cs: c, prDegraded: true }).attention).toEqual([]);
+  expect(c.acks).toEqual({ ci_failing: { id: 'sha1', at: null }, ready_to_merge: { id: '', at: null } });
 });
 
-test('junk (comment-reason) entries in ackedReasons are dropped, never muting comment attention', () => {
-  const c = cs({ ackedReasons: ['new_pr_comments'] });
-  const p = pr({ comments: [{ author: 'reviewer', body: 'x', createdAt: '2026-07-02T00:00:00Z' }] });
+// #184 review: a GitHub outage must not hide a new Jira status event.
+test('degraded PR data does not mute a newer Jira-only event', () => {
+  const c = cs({ acks: { status_changed: { id: '1', at: '2026-07-01T00:00:00Z' }, ci_failing: { id: 'sha1', at: null } },
+    statusEvent: { id: '2', at: '2026-07-02T00:00:00Z', actor: 'qa', from: 'Code Review', to: 'In Progress', qaRejected: false } });
+  expect(classifyCard({ ...base, card: card(), pr: null, cs: c, prDegraded: true }).attention).toEqual(['status_changed']);
+  expect(c.acks).toEqual({ ci_failing: { id: 'sha1', at: null } });
+});
+
+test('junk acks (comment reasons, non-string ids) are dropped, never muting comment attention', () => {
+  const c = cs({ acks: { new_pr_comments: { id: 'x', at: null }, ci_failing: { id: 5 } as unknown as Ack, ready_to_merge: 'sha' as unknown as Ack } });
+  const p = pr({ ciStatus: 'failing', headSha: 'a', comments: [{ author: 'reviewer', body: 'x', createdAt: '2026-07-02T00:00:00Z' }] });
   const r = classifyCard({ ...base, card: card(), pr: p, cs: c });
-  expect(r.attention).toContain('new_pr_comments');
-  expect(c.ackedReasons).toBeNull();
+  expect(r.attention).toEqual(['ci_failing', 'new_pr_comments']);
+  expect(c.acks).toBeNull();
 });
 
-test('In Test card without QA instructions -> missing_qa_instructions', () => {
+// #173 never-raise rules.
+test('bots and Jira automation never raise a comment reason', () => {
+  // Copilot comments as "Copilot", user type Bot (#184 review): github.ts flags it.
+  const p = pr({ comments: [{ author: 'dependabot[bot]', body: 'bump', createdAt: '2026-07-02T00:00:00Z' },
+    { author: 'Copilot', body: 'nit', createdAt: '2026-07-02T00:00:00Z', isBot: true }] });
+  const c = card({ comments: [{ authorId: 'auto', author: 'Automation for Jira', body: 'moved', createdAt: '2026-07-02T00:00:00Z', automation: true }] });
+  expect(classifyCard({ ...base, card: c, pr: p, cs: cs() }).attention).toEqual([]);
+});
+
+test('a status event by someone else raises qa_rejected or status_changed until acked or replaced', () => {
+  const event = { id: '10', at: '2026-07-02T00:00:00Z', actor: 'Kevin', from: 'In Test', to: 'In Progress' };
+  const c = cs({ statusEvent: { ...event, qaRejected: true } });
+  const r = classifyCard({ ...base, card: card(), pr: null, cs: c });
+  expect(r.attention).toEqual(['qa_rejected']);
+  expect(r.events.qa_rejected).toEqual({ id: '10', at: '2026-07-02T00:00:00Z', actor: 'Kevin' });
+  c.acks = { qa_rejected: { id: '10', at: null } };
+  expect(classifyCard({ ...base, card: card(), pr: null, cs: c }).attention).toEqual([]);
+  c.statusEvent = { ...event, id: '11', qaRejected: false };
+  expect(classifyCard({ ...base, card: card(), pr: null, cs: c }).attention).toEqual(['status_changed']);
+});
+
+// Hand-off gaps are quiet card flags since #173, never attention.
+test('an In Test card without QA instructions or a fix version gets quiet flags, not attention', () => {
   const r = classifyCard({ ...base, card: card({ status: 'In Test', description: 'just a fix' }), pr: null, cs: cs() });
-  expect(r.attention).toContain('missing_qa_instructions');
+  expect(r.attention).toEqual([]);
+  expect(r.flags).toEqual(['missing_qa_instructions', 'missing_fix_version']);
+  const desc = 'Fix the thing.\n----\n**QA test instructions**\n1. open the page';
+  expect(classifyCard({ ...base, card: card({ status: 'In Test', description: desc, fixVersions: ['1.0'] }), pr: null, cs: cs() }).flags).toEqual([]);
+  // An empty array is how Jira returns an unset field.
+  expect(classifyCard({ ...base, card: card({ status: 'In Test', description: desc, fixVersions: [] }), pr: null, cs: cs() }).flags).toEqual(['missing_fix_version']);
+  // Only In Test cards.
+  expect(classifyCard({ ...base, card: card({ status: 'In Progress' }), pr: null, cs: cs() }).flags).toEqual([]);
 });
 
 test('PR reasons list in order: CI before comments', () => {
   const comments = [{ author: 'reviewer', body: 'x', createdAt: '2026-07-02T00:00:00Z' }];
   const r = classifyCard({ ...base, card: card(), pr: pr({ ciStatus: 'failing', comments }), cs: cs() });
   expect(r.attention).toEqual(['ci_failing', 'new_pr_comments']);
-});
-
-test('In Test card with QA instructions raises nothing; the reason is ackable', () => {
-  const desc = 'Fix the thing.\n----\n**QA test instructions**\n1. open the page';
-  // fixVersions set so this stays a test of the QA rule alone.
-  const ok = classifyCard({ ...base, card: card({ status: 'In Test', description: desc, fixVersions: ['1.0'] }), pr: null, cs: cs() });
-  expect(ok.attention).toEqual([]);
-  // Acked: stays muted while the reason persists.
-  const s = cs({ ackedReasons: ['missing_qa_instructions'] });
-  const acked = classifyCard({ ...base, card: card({ status: 'In Test', description: '', fixVersions: ['1.0'] }), pr: null, cs: s });
-  expect(acked.attention).toEqual([]);
-  expect(s.ackedReasons).toEqual(['missing_qa_instructions']);
-});
-
-test('missing_qa_instructions only fires for In Test cards', () => {
-  const r = classifyCard({ ...base, card: card({ status: 'In Progress', description: '' }), pr: null, cs: cs() });
-  expect(r.attention).not.toContain('missing_qa_instructions');
-});
-
-// The other half of the hand-off gap. Same shape as the QA rule, and ackable.
-test('In Test card without a fix version -> missing_fix_version', () => {
-  const desc = '**QA test instructions**\n1. open the page';
-  const r = classifyCard({ ...base, card: card({ status: 'In Test', description: desc }), pr: null, cs: cs() });
-  expect(r.attention).toEqual(['missing_fix_version']);
-});
-
-test('In Test card with a fix version does not fire missing_fix_version', () => {
-  const desc = '**QA test instructions**\n1. open the page';
-  const c = card({ status: 'In Test', description: desc, fixVersions: ['1.2.3'] });
-  expect(classifyCard({ ...base, card: c, pr: null, cs: cs() }).attention).toEqual([]);
-});
-
-// An empty array is the shape Jira returns for an unset field, so it must read
-// as missing rather than as "present but empty".
-test('missing_fix_version treats an empty fixVersions array as unset', () => {
-  const c = card({ status: 'In Test', description: 'QA instructions: click it', fixVersions: [] });
-  expect(classifyCard({ ...base, card: c, pr: null, cs: cs() }).attention).toContain('missing_fix_version');
-});
-
-test('missing_fix_version only fires for In Test cards', () => {
-  const r = classifyCard({ ...base, card: card({ status: 'In Progress' }), pr: null, cs: cs() });
-  expect(r.attention).not.toContain('missing_fix_version');
-});
-
-test('missing_fix_version is ackable and survives as a state reason', () => {
-  const s = cs({ ackedReasons: ['missing_fix_version'] });
-  const r = classifyCard({ ...base, card: card({ status: 'In Test', description: 'QA instructions: go' }), pr: null, cs: s });
-  expect(r.attention).toEqual([]);
-  expect(s.ackedReasons).toEqual(['missing_fix_version']);
-});
-
-// Both gaps are typical on the same card; neither may mask the other.
-test('both hand-off reasons fire together', () => {
-  const r = classifyCard({ ...base, card: card({ status: 'In Test', description: 'just a fix' }), pr: null, cs: cs() });
-  expect(r.attention).toEqual(['missing_qa_instructions', 'missing_fix_version']);
 });
 
 test('In Test card with a new jira comment -> new_jira_comments', () => {
@@ -247,8 +288,8 @@ test('a project that renamed Blocked configures it, and the stock name keeps wor
 test('In Test matches case-insensitively and ignores surrounding space', () => {
   for (const status of ['in test', 'IN TEST', '  In Test  ']) {
     const c = card({ status, description: 'QA instructions: click it', fixVersions: ['1.0'] });
-    expect(classifyCard({ ...base, card: c, pr: null, cs: cs() }).attention).toEqual([]);
-    expect(classifyCard({ ...base, card: { ...c, description: '' }, pr: null, cs: cs() }).attention).toEqual(['missing_qa_instructions']);
+    expect(classifyCard({ ...base, card: c, pr: null, cs: cs() }).flags).toEqual([]);
+    expect(classifyCard({ ...base, card: { ...c, description: '' }, pr: null, cs: cs() }).flags).toEqual(['missing_qa_instructions']);
     // The same comparison gates the merged-not-in-test attention reason.
     expect(classifyCard({ ...base, card: c, pr: pr({ state: 'merged' }), cs: cs() }).attention).not.toContain('merged_not_in_test');
   }
@@ -431,7 +472,7 @@ test('status lists: any listed name matches, first entry is the primary', () => 
   expect(primaryStatus('In Test')).toBe('In Test');
 
   const listed: JiraStatuses = { ...statuses, inTest: ['QA', 'Testing'], review: ['PR Review', 'Peer Review'] };
-  expect(classifyCard({ ...base, statuses: listed, card: card({ status: 'Testing', description: '', fixVersions: ['1'] }), pr: null, cs: cs() }).attention).toEqual(['missing_qa_instructions']);
+  expect(classifyCard({ ...base, statuses: listed, card: card({ status: 'Testing', description: '', fixVersions: ['1'] }), pr: null, cs: cs() }).flags).toEqual(['missing_qa_instructions']);
   expect(isInReview('Peer Review', listed)).toBe(true);
 });
 

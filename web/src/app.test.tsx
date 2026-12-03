@@ -30,7 +30,7 @@ const item = (overrides: Partial<Item> = {}): Item => ({
 });
 
 const snap = (overrides: Partial<DashboardData> = {}): DashboardData => ({
-  updatedAt: '2026-08-01T00:00:00Z', errors: { jira: null, github: null }, queue: [], reviewRequests: [],
+  updatedAt: '2026-08-01T00:00:00Z', errors: { jira: null, github: null }, needsAttention: [], queue: [], reviewRequests: [],
   groups: [], filed: [], unlinkedPrs: [], doneCards: [], doneTotal: 0,
   newlyDone: [], recentActivity: [], prLog: [], ...overrides,
 });
@@ -148,8 +148,8 @@ test('the celebrate button explains itself instead of doing nothing (#54)', asyn
   expect(toast.textContent).toContain('reduced motion');
 });
 
-test('the tab title carries the TODO count and clears when it empties', () => {
-  act(() => { es().emit(snap({ queue: [entry('P-1'), entry('P-2')] })); });
+test('the tab title carries the Needs Attention count and clears when it empties', () => {
+  act(() => { es().emit(snap({ needsAttention: [entry('P-1'), entry('P-2')] })); });
   expect(document.title).toBe('(2) devhud');
 
   act(() => { es().emit(snap({ updatedAt: '2026-08-01T00:05:00Z' })); });
@@ -365,7 +365,7 @@ const entry = (key: string, reason = 'ci_failing'): QueueEntry => ({
 
 const attentionSnap = (keys: string[], updatedAt = '2026-08-01T00:05:00Z') => snap({
   updatedAt,
-  queue: keys.map(k => entry(k)),
+  needsAttention: keys.map(k => entry(k)),
 });
 
 test('the bell is hidden entirely when the browser has no Notification API', () => {
@@ -409,7 +409,7 @@ test('a blocked permission explains itself instead of silently doing nothing', a
   expect(localStorage.getItem('devhud-notify')).not.toBe('1');
 });
 
-test('a new TODO entry on a hidden tab fires one notification', () => {
+test('a new Needs Attention entry on a hidden tab fires one notification', () => {
   installNotification('granted');
   localStorage.setItem('devhud-notify', '1');
   remount();
@@ -420,9 +420,26 @@ test('a new TODO entry on a hidden tab fires one notification', () => {
 
   act(() => { es().emit(attentionSnap(['P-1', 'P-2'])); });
   expect(StubNotification.fired).toHaveLength(1);
-  expect(StubNotification.fired[0]!.title).toBe('New TODO');
+  expect(StubNotification.fired[0]!.title).toBe('Needs attention');
   expect(StubNotification.fired[0]!.body).toBe('P-2: CI failing on o/r#1');
   expect(StubNotification.fired[0]!.tag).toBe('devhud-attention');
+});
+
+// #184 review: notifications keyed on the entry alone never fired for a newer
+// event on an entry that stayed (another failing push, a newer comment).
+test('a newer event on an entry that never left fires a notification', () => {
+  installNotification('granted');
+  localStorage.setItem('devhud-notify', '1');
+  remount();
+  setHidden(true);
+  const snapAt = (eventId: string, updatedAt: string) => snap({ updatedAt, needsAttention: [{ ...entry('P-1'), eventId }] });
+
+  act(() => { es().emit(snapAt('sha1', '2026-08-01T00:00:00Z')); }); // connect replay: baseline
+  act(() => { es().emit(snapAt('sha1', '2026-08-01T00:05:00Z')); });
+  expect(StubNotification.fired).toEqual([]);
+  act(() => { es().emit(snapAt('sha2', '2026-08-01T00:10:00Z')); });
+  expect(StubNotification.fired).toHaveLength(1);
+  expect(StubNotification.fired[0]!.body).toBe('P-1: CI failing on o/r#1');
 });
 
 test('nothing fires while the tab is visible', () => {
@@ -466,24 +483,25 @@ test('To Do and Blocked cards render as status groups inside the board', () => {
   expect(host.querySelector('#blocked')).toBeNull();
 });
 
-test('the TODO queue renders above the board, empty state included', () => {
+test('Needs Attention renders above the board, empty state included', () => {
   act(() => { es().emit(snap({ groups: inProgress(item()) })); });
   const queue = host.querySelector('#queue')!;
+  expect(queue.textContent).toContain('Needs Attention');
   expect(queue.textContent).toContain('Nothing needs you right now.');
   // Above the board stats: the queue is the first thing on the page.
   expect(queue.compareDocumentPosition(host.querySelector('.pr-row-main:not(.queue-main)')!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
-  act(() => { es().emit(snap({ updatedAt: '2026-08-01T00:05:00Z', queue: [entry('P-1'), entry('P-2', 'new_pr_comments')] })); });
+  act(() => { es().emit(snap({ updatedAt: '2026-08-01T00:05:00Z', needsAttention: [entry('P-1'), entry('P-2', 'new_pr_comments')] })); });
   const rows = [...host.querySelectorAll('#queue .queue-row')];
   expect(rows).toHaveLength(2);
   expect(rows[0]!.textContent).toContain('P1');
   expect(rows[0]!.querySelector('a')!.getAttribute('href')).toBe('https://gh/pr/1');
 });
 
-test('Done on a TODO entry acks just that reason', async () => {
+test('Done on a Needs Attention entry acks just that reason', async () => {
   const fetchMock = vi.fn((_url: string, _init?: RequestInit) => Promise.resolve({ ok: true, json: () => Promise.resolve(snap()) }));
   vi.stubGlobal('fetch', fetchMock);
-  act(() => { es().emit(snap({ queue: [entry('P-1', 'new_pr_comments')] })); });
+  act(() => { es().emit(snap({ needsAttention: [entry('P-1', 'new_pr_comments')] })); });
 
   const done = host.querySelector('#queue .queue-done')!;
   await act(async () => { done.dispatchEvent(new Event('click', { bubbles: true })); });
@@ -494,10 +512,10 @@ test('Done on a TODO entry acks just that reason', async () => {
 
 // Review finding: Done on a queue entry ran the full-ack "advance to the next
 // needs-attention card" logic and opened a card the user never selected.
-test('Done on a TODO entry does not open or move the detail selection', async () => {
+test('Done on a Needs Attention entry does not open or move the detail selection', async () => {
   const board = snap({
     groups: inProgress(item(), item({ key: 'P-2' })),
-    queue: [entry('P-1', 'new_pr_comments')],
+    needsAttention: [entry('P-1', 'new_pr_comments')],
   });
   const fetchMock = vi.fn((url: string, _init?: RequestInit) => Promise.resolve({
     ok: true, json: () => Promise.resolve(url === '/api/data' ? board : { ok: true, jiraStatus: 'In Progress' }),
@@ -514,7 +532,7 @@ test('Done on a TODO entry does not open or move the detail selection', async ()
 
 test('a review-request entry links to the PR instead of selecting a card', () => {
   const pr: QueueEntry = { ...entry('o/a#9', 'review_requested'), kind: 'pr', title: 'Review requested: o/a#9 Add retries (sam)', url: 'https://gh/o/a/9' };
-  act(() => { es().emit(snap({ queue: [pr] })); });
+  act(() => { es().emit(snap({ needsAttention: [pr] })); });
   const main = host.querySelector('#queue .queue-main')!;
   expect(main.tagName).toBe('A');
   expect(main.getAttribute('href')).toBe('https://gh/o/a/9');
@@ -526,6 +544,6 @@ test('a review-request entry links to the PR instead of selecting a card', () =>
 test('a queue entry with no kind (older snapshot) still selects its card', () => {
   const legacy = { ...entry('P-1') } as Partial<QueueEntry>;
   delete legacy.kind;
-  act(() => { es().emit(snap({ groups: inProgress(item()), queue: [legacy as QueueEntry] })); });
+  act(() => { es().emit(snap({ groups: inProgress(item()), needsAttention: [legacy as QueueEntry] })); });
   expect(host.querySelector('#queue .queue-main')!.tagName).toBe('BUTTON');
 });

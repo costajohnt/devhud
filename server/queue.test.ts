@@ -19,7 +19,7 @@ const item = (o: Partial<Item> = {}): Item => ({
 });
 const groups = (...items: Item[]) => statusGroups(items);
 
-test('one entry per reason, ranked by priority then longest waiting', () => {
+test('one entry per reason, ranked by the rule table then longest waiting', () => {
   const q = buildQueue(groups(
     item({ key: 'P-1', attention: ['ready_to_merge'], updatedAt: '2026-07-01T00:00:00Z' }),
     item({ key: 'P-2', attention: ['new_pr_comments'], newComments: [
@@ -29,22 +29,36 @@ test('one entry per reason, ranked by priority then longest waiting', () => {
     item({ key: 'P-3', attention: ['ci_failing'], pr: prRef({ ciStatus: 'failing', ciNewFailures: ['lint'] }) }),
     item({ key: 'P-4', attention: ['merged_not_in_test'], updatedAt: '2026-07-03T00:00:00Z' }),
   ), statuses);
-  expect(q.map(e => e.id)).toEqual(['P-3:ci_failing', 'P-2:new_pr_comments', 'P-4:merged_not_in_test', 'P-1:ready_to_merge']);
+  expect(q.map(e => e.id)).toEqual(['P-3:ci_failing', 'P-2:new_pr_comments', 'P-1:ready_to_merge', 'P-4:merged_not_in_test']);
+  expect(q.map(e => e.priority)).toEqual([2, 3, 4, 6]);
   const comments = q[1]!;
   expect(comments.title).toBe('2 new PR comments from bob, amy');
   expect(comments.detail).toBe('newest');
   expect(comments.at).toBe('2026-07-02T00:00:00Z');
   expect(comments.url).toBe('https://gh/pr/7');
   expect(q[0]!.detail).toBe('lint');
-  expect(q[2]!.title).toBe('PR merged, move P-4 to In Test');
+  expect(q[3]!.title).toBe('PR merged, move P-4 to In Test');
 });
 
-test('a Jira comment on an In Test card is P1 (QA waiting); elsewhere P2', () => {
+// The rank comes from the table alone (#173); QA waiting is said in the title.
+test('a Jira comment on an In Test card says QA is waiting, at the comment rank', () => {
   const c = { source: 'jira' as const, author: 'qa', body: 'fails on staging', createdAt: '2026-07-02T00:00:00Z' };
   const [qa] = buildQueue(groups(item({ jiraStatus: 'In Test', attention: ['new_jira_comments'], newComments: [c] })), statuses);
-  expect(qa).toMatchObject({ priority: 1, url: 'https://jira/P-1', title: '1 new Jira comment from qa (QA waiting)' });
-  const [dev] = buildQueue(groups(item({ attention: ['new_jira_comments'], newComments: [c] })), statuses);
-  expect(dev!.priority).toBe(2);
+  expect(qa).toMatchObject({ priority: 3, url: 'https://jira/P-1', title: '1 new Jira comment from qa (QA waiting)' });
+});
+
+test('status events name who moved the card; QA rejection outranks everything but changes requested', () => {
+  const ev = { id: '10', at: '2026-07-02T00:00:00Z', actor: 'Kevin' };
+  const q = buildQueue(groups(
+    item({ key: 'P-1', attention: ['status_changed'], events: { status_changed: ev }, jiraStatus: 'Code Review' }),
+    item({ key: 'P-2', attention: ['ci_failing'], pr: prRef({ ciStatus: 'failing' }) }),
+    item({ key: 'P-3', jiraUrl: 'https://jira/P-3', attention: ['qa_rejected'], events: { qa_rejected: ev } }),
+  ), statuses);
+  expect(q.map(e => [e.id, e.priority, e.title, e.url, e.eventId])).toEqual([
+    ['P-3:qa_rejected', 1, 'P-3 sent back to In Progress by Kevin', 'https://jira/P-3', '10'],
+    ['P-2:ci_failing', 2, 'CI failing on o/r#7', 'https://gh/pr/7', undefined],
+    ['P-1:status_changed', 5, 'P-1 moved to Code Review by Kevin', 'https://jira/P-1', '10'],
+  ]);
 });
 
 test('classify adds changes_requested and ready_to_merge, but not ready_to_merge on red CI or a draft', () => {
@@ -80,11 +94,11 @@ test('per-reason ack dismisses one entry, keeps the others, and rebuilds the que
   const cs = cardState(state, 'P-1');
   expect(cs.lastSeenPr).toBe('2026-07-10T00:00:00Z');
   expect(cs.lastSeenJira).toBeNull();
-  expect(state.snapshot!.queue.map(e => e.reason)).toEqual(['ci_failing', 'new_jira_comments']);
+  expect(state.snapshot!.needsAttention.map(e => e.reason)).toEqual(['ci_failing', 'new_jira_comments']);
 
   expect(applyAction({ state, config, type: 'ack', key: 'P-1', reason: 'ci_failing' })).toEqual({ ok: true, jiraStatus: 'In Progress' });
-  expect(cs.ackedReasons).toEqual(['ci_failing']);
-  expect(state.snapshot!.queue.map(e => e.reason)).toEqual(['new_jira_comments']);
+  expect(cs.acks).toEqual({ ci_failing: { id: '', at: expect.any(String) } });
+  expect(state.snapshot!.needsAttention.map(e => e.reason)).toEqual(['new_jira_comments']);
 });
 
 test('per-reason ack rejects unknown reasons', () => {
@@ -94,15 +108,16 @@ test('per-reason ack rejects unknown reasons', () => {
 
 test('a full ack also rebuilds the queue', () => {
   const state = stateWith(item({ attention: ['ready_to_merge'], pr: prRef({ reviewState: 'approved' }) }));
-  state.snapshot!.queue = buildQueue(state.snapshot!.groups, statuses);
-  expect(state.snapshot!.queue).toHaveLength(1);
+  state.snapshot!.needsAttention = buildQueue(state.snapshot!.groups, statuses);
+  expect(state.snapshot!.needsAttention).toHaveLength(1);
   applyAction({ state, config, type: 'ack', key: 'P-1' });
-  expect(state.snapshot!.queue).toEqual([]);
+  expect(state.snapshot!.needsAttention).toEqual([]);
 });
 
-test('same priority and age: reason order breaks the tie (CI before review)', () => {
-  const q = buildQueue(groups(item({ attention: ['changes_requested', 'ci_failing'], pr: prRef({ ciStatus: 'failing', reviewState: 'changes_requested' }) })), statuses);
-  expect(q.map(e => e.reason)).toEqual(['ci_failing', 'changes_requested']);
+test('same rank and age: table order breaks the tie (PR comments before Jira comments)', () => {
+  const c = (source: 'github' | 'jira') => ({ source, author: 'a', body: 'x', createdAt: '2026-07-02T00:00:00Z' });
+  const q = buildQueue(groups(item({ attention: ['new_jira_comments', 'new_pr_comments'], newComments: [c('jira'), c('github')] })), statuses);
+  expect(q.map(e => e.reason)).toEqual(['new_pr_comments', 'new_jira_comments']);
 });
 
 // Review finding: acking a reason the card does not show (or a card off the
@@ -111,8 +126,8 @@ test('per-reason ack of an absent reason or off-board card records nothing', () 
   const state = stateWith(item({ attention: ['new_pr_comments'], newComments: [{ source: 'github', author: 'a', body: 'x', createdAt: '2026-07-02T00:00:00Z' }] }));
   expect(applyAction({ state, config, type: 'ack', key: 'P-1', reason: 'ci_failing' })).toEqual({ ok: true, jiraStatus: 'In Progress' });
   expect(applyAction({ state, config, type: 'ack', key: 'P-9', reason: 'ci_failing' })).toEqual({ ok: true, jiraStatus: null });
-  expect(cardState(state, 'P-1').ackedReasons ?? null).toBeNull();
-  expect(cardState(state, 'P-9').ackedReasons ?? null).toBeNull();
+  expect(cardState(state, 'P-1').acks ?? null).toBeNull();
+  expect(cardState(state, 'P-9').acks ?? null).toBeNull();
   expect(cardState(state, 'P-1').lastSeenPr).toBeNull();
 });
 
@@ -133,6 +148,6 @@ test('the queue is fed from every group and ignores group order', () => {
   const c = item({ key: 'P-3', jiraStatus: 'In Progress', attention: ['merged_not_in_test'] });
   const one = buildQueue(statusGroups([a, b, c], ['Code Review', 'Blocked', 'In Progress']), statuses);
   const two = buildQueue(statusGroups([c, b, a], ['In Progress', 'Blocked', 'Code Review']), statuses);
-  expect(one.map(e => e.id)).toEqual(['P-3:merged_not_in_test', 'P-1:ready_to_merge']);
+  expect(one.map(e => e.id)).toEqual(['P-1:ready_to_merge', 'P-3:merged_not_in_test']);
   expect(two).toEqual(one);
 });

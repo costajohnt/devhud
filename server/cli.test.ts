@@ -45,7 +45,7 @@ function boardItem(overrides: Partial<Item> = {}): Item {
 
 function makeSnapshot(overrides: Partial<Snapshot> = {}): Snapshot {
   return {
-    updatedAt: 'x', errors: { jira: null, github: null }, queue: [], reviewRequests: [],
+    updatedAt: 'x', errors: { jira: null, github: null }, needsAttention: [], queue: [], reviewRequests: [],
     groups: [], filed: [], unlinkedPrs: [],
     doneCards: [], doneTotal: 0, newlyDone: [], recentActivity: [],
     prLog: [],
@@ -442,22 +442,28 @@ test('pr-comment with a bare repo name sends the org-qualified repo and the verb
   }
 });
 
-// Review finding: a state file from before the queue existed migrates to
-// queue: [], and direct mode used to print "Nothing needs you" until the
-// next refresh. opSnapshot rebuilds it from the groups.
-test('todo in direct mode rebuilds the queue from a pre-queue snapshot', async () => {
+// Review finding: a state file from before the list existed migrates to
+// [], and direct mode used to print "Nothing needs you" until the next
+// refresh. opSnapshot rebuilds it from the groups.
+test('attention in direct mode rebuilds Needs Attention from a pre-list snapshot; todo is a deprecated alias', async () => {
   const statePath = tempStatePath();
   const state = emptyState();
   const pr = { repo: 'o/r', number: 4, url: 'https://gh/pr/4', branch: 'b', state: 'open' as const, ciStatus: 'failing' as const, reviewState: 'none' as const };
   state.snapshot = makeSnapshot({
     groups: [{ status: 'In Progress', items: [boardItem({ pr })] }],
   });
-  state.snapshot.queue = [];
+  state.snapshot.needsAttention = state.snapshot.queue = [];
   saveState(statePath, state);
-  const { code, out } = await run(['todo'], { config, statePath, viaServer: false });
+  const { code, out, err } = await run(['attention'], { config, statePath, viaServer: false });
   expect(code).toBe(0);
-  expect(out).toContain('P1  P-1  CI failing on o/r#4');
+  expect(out).toContain('Needs Attention (1):');
+  expect(out).toContain('P2  P-1  CI failing on o/r#4');
   expect(out).toContain('devhud ack P-1 ci_failing');
+  expect(err).not.toContain('deprecated');
+  const old = await run(['todo', '--json'], { config, statePath, viaServer: false });
+  expect(old.code).toBe(0);
+  expect(old.err).toContain('devhud todo is deprecated; use devhud attention');
+  expect((JSON.parse(old.out) as { id: string }[]).map(e => e.id)).toEqual(['P-1:ci_failing']);
 });
 
 test('wantsHelp: flag-position help only, never inside free text', () => {

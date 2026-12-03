@@ -51,11 +51,11 @@ test('fetchReviewRequests isolates a failing identity into errors', async () => 
   expect(r.failedRepos).toEqual(['o/a']);
 });
 
-test('review requests become P2 PR-kind queue entries; dismissed ones are skipped', () => {
+test('review requests become rank 3 PR-kind entries; dismissed ones are skipped', () => {
   const q = buildQueue([], statuses, [rr(), rr({ id: 'o/a#10', number: 10, dismissed: true })]);
   expect(q).toEqual([{
     id: 'o/a#9:review_requested', kind: 'pr', key: 'o/a#9', summary: 'Add retries', reason: 'review_requested',
-    priority: 2, title: 'Review requested: o/a#9 Add retries (sam)', detail: null, url: 'https://gh/o/a/9', at: '2026-07-02T00:00:00Z',
+    priority: 3, title: 'Review requested: o/a#9 Add retries (sam)', detail: null, url: 'https://gh/o/a/9', at: '2026-07-02T00:00:00Z',
   }]);
 });
 

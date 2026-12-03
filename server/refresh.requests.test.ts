@@ -11,6 +11,7 @@ import type { Config, Card } from './types.ts';
 
 vi.mock('./jira.ts', () => ({
   fetchJiraCards: vi.fn(() => Promise.resolve([])),
+  fetchStatusChanges: vi.fn(() => Promise.resolve([])),
   doneWatermark: vi.fn(() => undefined),
 }));
 

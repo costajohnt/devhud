@@ -149,11 +149,11 @@ test('loadState migrates a bucket-era state file: groups rebuilt, pins dropped, 
   expect(s.snapshot).not.toHaveProperty('buckets');
   expect(s.snapshot).not.toHaveProperty('todo');
   expect(s.snapshot).not.toHaveProperty('blocked');
-  expect(s.cards['P-1']).toEqual({ lastSeenPr: null, lastSeenJira: null, ackedReasons: ['ci_failing'] });
+  expect(s.cards['P-1']).toEqual({ lastSeenPr: null, lastSeenJira: null, acks: { ci_failing: { id: '', at: null } } });
   // Saving writes none of the legacy keys back.
   saveState(path, s);
   const saved = readFileSync(path, 'utf8');
-  for (const k of ['"buckets"', '"bucket"', '"pinned"', '"override"', '"overrideAt"', '"lastStatus"', '"todo":', '"blocked":']) expect(saved).not.toContain(k);
+  for (const k of ['"buckets"', '"bucket"', '"pinned"', '"override"', '"overrideAt"', '"lastStatus"', '"todo":', '"blocked":', '"ackedReasons"']) expect(saved).not.toContain(k);
 });
 
 test('loadState gives a snapshot with neither groups nor buckets an empty board', () => {
@@ -193,11 +193,36 @@ test('saveState rotates the previous file to .bak before writing', () => {
   expect(JSON.parse(readFileSync(path, 'utf8')).cards.B.lastSeenJira).toBe('in_qa');
 });
 
-test('loadState coerces a malformed (non-array) ackedReasons to null', () => {
+test('loadState drops a malformed (non-array) ackedReasons and resets malformed acks', () => {
   const dir = mkdtempSync(join(tmpdir(), 'jd-'));
   const path = join(dir, 'state.json');
-  writeFileSync(path, JSON.stringify({ cards: { 'P-1': { lastSeenPr: null, lastSeenJira: null, override: null, overrideAt: null, ackedReasons: 'ci_failing' } } }));
-  expect(loadState(path).cards['P-1']!.ackedReasons).toBeNull();
+  writeFileSync(path, JSON.stringify({ cards: {
+    'P-1': { lastSeenPr: null, lastSeenJira: null, override: null, overrideAt: null, ackedReasons: 'ci_failing' },
+    'P-2': { lastSeenPr: null, lastSeenJira: null, acks: ['ci_failing'] },
+  } }));
+  const s = loadState(path);
+  expect(s.cards['P-1']).toEqual({ lastSeenPr: null, lastSeenJira: null });
+  expect(s.cards['P-2']!.acks).toBeNull();
+});
+
+// #172: pre-#172 acks become event-scoped acks. The two auto-transition
+// reasons keep the event they were scoped to (same id format); the rest
+// record '' and adopt the current event on the next healthy refresh unless
+// it is newer than the last snapshot's data (#184 review), so an upgrade
+// re-raises nothing that was acked. Card-less PR acks migrate too.
+test('loadState migrates ackedReasons and autoTransitionEvent to event-scoped acks', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'jd-'));
+  const path = join(dir, 'state.json');
+  writeFileSync(path, JSON.stringify({
+    cards: { 'P-1': { lastSeenPr: null, lastSeenJira: null, ackedReasons: ['ci_failing', 'merged_multi_pr', 'missing_fix_version', 7], autoTransitionEvent: 'P-1@o/r#4|multi-pr' } },
+    ownPrs: { 'o/r#4': { lastSeenPr: null, ackedReasons: ['ready_to_merge'] } },
+    snapshot: { updatedAt: '2026-07-05T00:00:00Z', dataAsOf: '2026-07-04T00:00:00Z', errors: { jira: null, github: null }, groups: [] },
+  }));
+  const s = loadState(path);
+  const at = '2026-07-04T00:00:00Z';
+  // missing_fix_version is no longer a reason: applyAcks drops it on the next refresh.
+  expect(s.cards['P-1']).toEqual({ lastSeenPr: null, lastSeenJira: null, acks: { ci_failing: { id: '', at }, merged_multi_pr: { id: 'P-1@o/r#4|multi-pr', at }, missing_fix_version: { id: '', at } } });
+  expect(s.ownPrs!['o/r#4']).toEqual({ lastSeenPr: null, acks: { ready_to_merge: { id: '', at } } });
 });
 
 test('loadState drops a null card entry without discarding the rest of the file', () => {

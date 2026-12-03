@@ -33,6 +33,7 @@ function reviewDotClass(state: string): string {
 // reads before any activity history.
 function nextAction(item: Item): string {
   const a = item.attention;
+  const flags = item.flags ?? [];
   const n = item.newComments.length;
   // PR fact, not attention flag — an acked card with red CI still needs the
   // build fixed, even though its queue entry is gone.
@@ -44,11 +45,11 @@ function nextAction(item: Item): string {
   }
   if (n > 0) return `Respond to ${n} new comment${n > 1 ? 's' : ''}`;
   if (a.includes('merged_not_in_test')) return 'PR merged — move the card to QA / In Test';
-  if (a.includes('missing_qa_instructions') && a.includes('missing_fix_version')) {
+  if (flags.includes('missing_qa_instructions') && flags.includes('missing_fix_version')) {
     return 'In Test without a fix version or QA instructions — add both to the Jira card';
   }
-  if (a.includes('missing_qa_instructions')) return 'In Test without QA instructions — add them to the Jira description';
-  if (a.includes('missing_fix_version')) return 'In Test without a fix version — set it from the PR base branch';
+  if (flags.includes('missing_qa_instructions')) return 'In Test without QA instructions — add them to the Jira description';
+  if (flags.includes('missing_fix_version')) return 'In Test without a fix version — set it from the PR base branch';
   if (item.pr?.state === 'open') {
     if (item.pr.isDraft) return 'Draft PR — self review before requesting peer review';
     if (item.pr.reviewState === 'changes_requested') return 'Changes requested — address the review';

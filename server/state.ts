@@ -1,7 +1,7 @@
 import { readFileSync, writeFileSync, renameSync, mkdirSync, chmodSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { statusGroups } from './classify.ts';
-import type { State, CelebratedEntry, Snapshot, Item } from './types.ts';
+import type { Ack, State, CelebratedEntry, Snapshot, Item } from './types.ts';
 
 export function emptyState(): State {
   // Null-prototype cards dict: defense in depth against prototype pollution
@@ -19,11 +19,10 @@ export function emptyState(): State {
 // null prototype re-established after every load — Object.create(null)
 // only protects state built fresh via emptyState().
 function withNullProtoCards(state: State): State {
+  // A pre-#172 ack was taken on data no newer than the last snapshot's.
+  const asOf = state.snapshot?.dataAsOf ?? state.snapshot?.updatedAt;
+  const horizon = typeof asOf === 'string' ? asOf : null;
   state.cards = Object.assign(Object.create(null), state.cards) as State['cards'];
-  // state.json is hand-editable: coerce a non-array ackedReasons to null here
-  // at the load boundary so one bad field can't throw inside classifyCard on
-  // every subsequent refresh (or silently spread a string into characters in
-  // ackReasons). classifyCard filters element junk against STATE_REASONS.
   for (const k of Object.keys(state.cards)) {
     const cs = state.cards[k];
     // A null/non-object entry (plausible hand-edit to "reset" a card) must
@@ -35,10 +34,7 @@ function withNullProtoCards(state: State): State {
       delete state.cards[k];
       continue;
     }
-    if (cs.ackedReasons != null && !Array.isArray(cs.ackedReasons)) {
-      console.warn(`devhud: card ${k} has a malformed ackedReasons in the state file; resetting it`);
-      cs.ackedReasons = null;
-    }
+    migrateAcks(cs, `card ${k}`, horizon);
     // Manual pins went with the bucket board (#171); drop them so the next
     // save stops writing them.
     const legacy = cs as { override?: unknown; overrideAt?: unknown; lastStatus?: unknown };
@@ -46,7 +42,42 @@ function withNullProtoCards(state: State): State {
     delete legacy.overrideAt;
     delete legacy.lastStatus;
   }
+  for (const [ref, ps] of Object.entries(state.ownPrs ?? {})) {
+    if (ps && typeof ps === 'object') migrateAcks(ps, `PR ${ref}`, horizon);
+  }
   return state;
+}
+
+// Pre-#172 acks were a list of reasons muted while continuously true
+// (ackedReasons, plus autoTransitionEvent scoping the two decision
+// reasons). Each becomes an event-scoped ack: the auto-transition ones keep
+// their event id (same format), the rest record '' and adopt whatever event
+// is current on the next healthy refresh unless it is newer than the last
+// snapshot's data, so an upgrade keeps everything acked muted until
+// something newer happens. state.json is hand-editable: acks of the wrong
+// shape reset to null here at the load boundary rather than throwing inside
+// classify on every refresh; applyAcks drops element junk (unknown reasons,
+// malformed acks).
+type LegacyAcks = { acks?: Record<string, Ack> | null; ackedReasons?: unknown; autoTransitionEvent?: unknown };
+function migrateAcks(o: LegacyAcks, what: string, horizon: string | null): void {
+  const { ackedReasons: old, autoTransitionEvent: event } = o;
+  delete o.ackedReasons;
+  delete o.autoTransitionEvent;
+  if (o.acks != null && (typeof o.acks !== 'object' || Array.isArray(o.acks))) {
+    console.warn(`devhud: ${what} has malformed acks in the state file; resetting them`);
+    o.acks = null;
+  }
+  if (old == null) return;
+  if (!Array.isArray(old)) {
+    console.warn(`devhud: ${what} has a malformed ackedReasons in the state file; dropping it`);
+    return;
+  }
+  const scoped = typeof event === 'string' ? event : '';
+  const acks: Record<string, Ack> = { ...o.acks };
+  for (const r of old) {
+    if (typeof r === 'string') acks[r] ??= { id: r === 'merged_multi_pr' || r === 'auto_transition_blocked' ? scoped : '', at: horizon };
+  }
+  o.acks = Object.keys(acks).length ? acks : null;
 }
 
 // Older states carry a `celebrated` list of merged PRs (plain "org/repo#42"
@@ -89,9 +120,10 @@ function migrateSnapshot(state: State): State {
   if (state.snapshot && !Array.isArray(state.snapshot.filed)) {
     state.snapshot.filed = [];
   }
-  // The next refresh rebuilds it; empty until then is the honest value.
-  if (state.snapshot && !Array.isArray(state.snapshot.queue)) {
-    state.snapshot.queue = [];
+  // The next refresh (or ops.ts rebuildQueue) rebuilds it; empty until then
+  // is the honest value. `queue` is the pre-#172 name.
+  if (state.snapshot && !Array.isArray(state.snapshot.needsAttention)) {
+    state.snapshot.needsAttention = state.snapshot.queue = Array.isArray(state.snapshot.queue) ? state.snapshot.queue : [];
   }
   if (state.snapshot && !Array.isArray(state.snapshot.reviewRequests)) {
     state.snapshot.reviewRequests = [];
@@ -194,7 +226,7 @@ export function saveState(path: string, state: State): void {
 export function emptySnapshot(): Snapshot {
   return {
     updatedAt: null, dataAsOf: null, errors: { jira: null, github: null },
-    groups: [], queue: [], reviewRequests: [], unlinkedPrs: [],
+    groups: [], needsAttention: [], queue: [], reviewRequests: [], unlinkedPrs: [],
     doneCards: [], doneTotal: 0, newlyDone: [], recentActivity: [],
     prLog: [], filed: [],
   };

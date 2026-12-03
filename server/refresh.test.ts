@@ -9,6 +9,7 @@ import type { Config, Card, Pr, FiledMeta, Snapshot } from './types.ts';
 vi.mock('./jira.ts', () => ({
   fetchJiraCards: vi.fn(() => Promise.reject(new Error('jira down'))),
   fetchFiledCards: vi.fn(() => Promise.resolve([])),
+  fetchStatusChanges: vi.fn(() => Promise.resolve([])),
   doneWatermark: vi.fn(() => undefined),
 }));
 // Only the two network functions are stubbed; isThrottleMessage is pure and
@@ -94,12 +95,16 @@ test('a Blocked card is grouped without attention even with a red PR or unseen c
   expect(p.queue).toEqual([]);
 });
 
-test('a Blocked card forgets acked reasons like the other unclassified routes', () => {
+// #172/#173: acks are event-scoped, so a Blocked card keeps them; the one
+// thing it raises is a status change by someone else.
+test('a Blocked card keeps its acks and raises only a status change by someone else', () => {
   const state = emptyState();
-  state.cards['PROJ-B'] = { lastSeenPr: null, lastSeenJira: null, ackedReasons: ['ci_failing'] };
+  state.cards['PROJ-B'] = { lastSeenPr: null, lastSeenJira: null, acks: { ci_failing: { id: 'h1', at: null } },
+    statusEvent: { id: '7', at: '2026-07-09T00:00:00Z', actor: 'PM', from: 'In Progress', to: 'Blocked', qaRejected: false } };
   const cards = [card({ key: 'PROJ-B', status: 'Blocked', statusCategory: 'indeterminate' })];
-  buildSnapshot({ cards, prs: [], state, config, errors: {} });
-  expect(state.cards['PROJ-B']!.ackedReasons).toBeNull();
+  const p = buildSnapshot({ cards, prs: [], state, config, errors: {} });
+  expect(p.needsAttention.map(e => [e.id, e.title])).toEqual([['PROJ-B:status_changed', 'PROJ-B moved to Blocked by PM']]);
+  expect(state.cards['PROJ-B']!.acks).toEqual({ ci_failing: { id: 'h1', at: null } });
 });
 
 test('an assigned card in the To Do category is grouped without attention', () => {
@@ -561,20 +566,20 @@ test('item comment history is capped per source so a chatty PR cannot evict Jira
   expect(ts).toEqual([...ts].sort().reverse());
 });
 
-test('routing off-board (Done) forgets acked reasons so a reopened card re-triggers', () => {
+test('a card routed off-board (Done) keeps its acks; a reopened card raises only a newer merge', () => {
   const state = emptyState();
   const prs = [pr({ branch: 'PROJ-1-x', state: 'merged', mergedAt: '2026-07-03T00:00:00Z' })];
   // ack while active
-  state.cards['PROJ-1'] = { lastSeenPr: null, lastSeenJira: null, ackedReasons: ['merged_not_in_test'] };
+  state.cards['PROJ-1'] = { lastSeenPr: null, lastSeenJira: null, acks: { merged_not_in_test: { id: 'o/r#1', at: null } } };
   buildSnapshot({ cards: [card({ status: 'Done' })], prs, state, config, errors: {} });
-  expect(state.cards['PROJ-1']!.ackedReasons).toBeNull();
+  expect(state.cards['PROJ-1']!.acks).toEqual({ merged_not_in_test: { id: 'o/r#1', at: null } });
   // reopened on the SAME merge: the card already went through QA for it, so
   // this is a rejection, not a forgotten move — no re-flag (H1).
   const p = buildSnapshot({ cards: [card()], prs, state, config, errors: {} });
   expect(all(p)[0]!.attention).not.toContain('merged_not_in_test');
-  // A NEW merge after the card was last seen Done is a fresh event again and,
-  // with the ack forgotten, re-triggers. (Future date: reachedTestAt is the
-  // wall clock of the Done refresh above.)
+  // A NEW merge after the card was last seen Done is a newer event, so it
+  // re-triggers past the ack. (Future date: reachedTestAt is the wall clock
+  // of the Done refresh above.)
   const later = [pr({ branch: 'PROJ-1-y', number: 2, state: 'merged', mergedAt: '2999-01-01T00:00:00Z' })];
   const p2 = buildSnapshot({ cards: [card()], prs: later, state, config, errors: {} });
   expect(all(p2)[0]!.attention).toContain('merged_not_in_test');
@@ -602,21 +607,22 @@ test('buildSnapshot excludes write-back comment ids from the own-reply watermark
 
 test('a GitHub error marks PR data degraded so acks are not pruned', () => {
   const state = emptyState();
-  state.cards['PROJ-1'] = { lastSeenPr: null, lastSeenJira: null, ackedReasons: ['ci_failing'] };
+  state.cards['PROJ-1'] = { lastSeenPr: null, lastSeenJira: null, acks: { ci_failing: { id: '', at: null } } };
   buildSnapshot({ cards: [card()], prs: [], state, config, errors: { github: 'boom' } });
-  expect(state.cards['PROJ-1']!.ackedReasons).toEqual(['ci_failing']);
+  expect(state.cards['PROJ-1']!.acks).toEqual({ ci_failing: { id: '', at: null } });
 });
 
 test('an unrelated repo failure does not stop ack-pruning for cards whose PR data is healthy', async () => {
   const { fetchPrs } = await import('./github.ts');
   const state = emptyState();
   state.lastCards = [card()]; // fetchJiraCards is mocked to reject in this suite
-  state.cards['PROJ-1'] = { lastSeenPr: null, lastSeenJira: null, ackedReasons: ['ci_failing'] };
+  // A pre-#172 ack (''): dropped once its reason has cleared.
+  state.cards['PROJ-1'] = { lastSeenPr: null, lastSeenJira: null, acks: { ci_failing: { id: '', at: null } } };
   // o/r fetched fine (CI now green — the acked reason has cleared); o/dead is
   // permanently broken. The stale-repo failure must degrade only o/dead.
   vi.mocked(fetchPrs).mockResolvedValueOnce({ prs: [pr({ ciStatus: 'passing' })], errors: ['o/dead: Not Found'], failedRepos: ['o/dead'] });
   await refresh({ config, state });
-  expect(state.cards['PROJ-1']!.ackedReasons).toBeNull();
+  expect(state.cards['PROJ-1']!.acks).toBeNull();
 });
 
 test('a whole-fetch GitHub failure degrades everything and preserves acks', async () => {
@@ -627,10 +633,10 @@ test('a whole-fetch GitHub failure degrades everything and preserves acks', asyn
   // can keep the ack. With failing CI here the reason was still present and
   // the ack survived with or without degradation, so this tested nothing.
   state.lastPrs = [pr({ ciStatus: 'passing' })];
-  state.cards['PROJ-1'] = { lastSeenPr: null, lastSeenJira: null, ackedReasons: ['ci_failing'] };
+  state.cards['PROJ-1'] = { lastSeenPr: null, lastSeenJira: null, acks: { ci_failing: { id: '', at: null } } };
   vi.mocked(fetchPrs).mockRejectedValueOnce(new Error('github down'));
   await refresh({ config, state });
-  expect(state.cards['PROJ-1']!.ackedReasons).toEqual(['ci_failing']);
+  expect(state.cards['PROJ-1']!.acks).toEqual({ ci_failing: { id: '', at: null } });
 });
 
 // Regression guard for the GitHub secondary (concurrency) rate limit. The
@@ -758,6 +764,23 @@ test('a last-known PR enriched before enrichedAt existed is re-enriched once rat
   vi.mocked(enrichPr).mockClear();
   await refresh({ config, state });
   expect(enrichPr).toHaveBeenCalledTimes(1);
+});
+
+// #184 review: a row enriched before #173 has a review verdict but no review
+// behind it, so its review acks would be scoped to no event. Re-enriched
+// once; a row that has the review is reused as before.
+test('a last-known PR with a review verdict but no review time is re-enriched once', async () => {
+  const { fetchPrs, enrichPr } = await import('./github.ts');
+  const confirmed = { enriched: true, enrichedAt: '2026-07-02T00:00:00Z', enrichConfirmed: true, reviewState: 'changes_requested' as const };
+  for (const [last, calls] of [[pr(confirmed), 1], [pr({ ...confirmed, reviewedAt: '2026-07-01T00:00:00Z', reviewedBy: 'amy' }), 0]] as const) {
+    const state = emptyState();
+    state.lastCards = [card()];
+    state.lastPrs = [last];
+    vi.mocked(fetchPrs).mockResolvedValueOnce({ prs: [pr({ reviewState: 'none' })], errors: [], failedRepos: [] });
+    vi.mocked(enrichPr).mockClear();
+    await refresh({ config, state });
+    expect(enrichPr).toHaveBeenCalledTimes(calls);
+  }
 });
 
 // #69: a throttle that outlives gh()'s retries used to reach the banner as a raw

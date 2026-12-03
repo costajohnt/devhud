@@ -38,7 +38,7 @@ function tempConfigFile(overrides: { demo?: boolean; writeEnabled?: boolean }): 
 function seedSnapshot(statePath: string) {
   const state = emptyState();
   const snapshot: Snapshot = {
-    updatedAt: '2026-07-01T00:00:00Z', errors: { jira: null, github: null }, queue: [], reviewRequests: [],
+    updatedAt: '2026-07-01T00:00:00Z', errors: { jira: null, github: null }, needsAttention: [], queue: [], reviewRequests: [],
     groups: [{
       status: 'In Progress',
       items: [{
@@ -93,8 +93,8 @@ test('ackCard clears attention in place (direct mode)', async () => {
 });
 
 // M9: `reason` must reach opAction. Dropping it turns a per-entry dismissal
-// into a whole-card ack (every flag cleared, every TODO entry gone).
-test('ackCard with a reason dismisses only that TODO entry and leaves the card\'s others', async () => {
+// into a whole-card ack (every flag cleared, every Needs Attention entry gone).
+test('ackCard with a reason dismisses only that Needs Attention entry and leaves the card\'s others', async () => {
   const statePath = tempStatePath();
   const state = seedSnapshot(statePath);
   const seeded = state.snapshot!.groups[0]!.items[0]!;
@@ -108,7 +108,7 @@ test('ackCard with a reason dismisses only that TODO entry and leaves the card\'
   expect(item.attention).toEqual(['new_jira_comments']);
   expect(item.newComments.map(c => c.source)).toEqual(['jira']);
   expect(persisted.cards['P-1']!.lastSeenJira).toBeNull();
-  expect(persisted.snapshot!.queue.map(e => e.reason)).toEqual(['new_jira_comments']);
+  expect(persisted.snapshot!.needsAttention.map(e => e.reason)).toEqual(['new_jira_comments']);
 });
 
 test('cardComments returns the item\'s full comment history and newComments', async () => {

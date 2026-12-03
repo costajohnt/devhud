@@ -1,12 +1,13 @@
-// The TODO queue: every pending thing on the board that needs the developer,
-// one entry per (card, attention reason), ranked. Derived purely from the
-// snapshot's board items, so it is rebuilt after every refresh and every
-// action and can never drift from the badges the board shows.
+// Needs Attention (#172): every pending thing on the board that needs the
+// developer, one entry per (card, attention reason), ranked by the rule
+// table (reasons.ts). Derived purely from the snapshot's board items, so it
+// is rebuilt after every refresh and every action and can never drift from
+// the highlights the board shows.
 import { autoTransitionId, primaryStatus, sameStatus } from './classify.ts';
 import { REASONS, QUEUE_REASONS, isReason } from './reasons.ts';
 import type { AutoTransitionRecord, Item, JiraStatuses, QueueEntry, ReviewRequest, Snapshot, StatusGroup, UnlinkedPr } from './types.ts';
 
-// Every reason the queue knows how to render (reasons.ts). Also the
+// Every reason Needs Attention knows how to render (reasons.ts). Also the
 // allowlist for a per-reason ack (actions.ts), so an ack can't name something
 // the queue would never show.
 export { QUEUE_REASONS };
@@ -21,14 +22,25 @@ type Ledger = Record<string, AutoTransitionRecord> | undefined;
 function entry(item: Item, reason: string, statuses: JiraStatuses, ledger?: Ledger): QueueEntry | null {
   const pr = item.pr;
   const prName = pr ? `${pr.repo}#${pr.number}` : '';
-  const base = { id: `${item.key}:${reason}`, kind: 'card' as const, key: item.key, summary: item.summary, reason, priority: isReason(reason) ? REASONS[reason].priority : 3, detail: null as string | null, at: item.updatedAt };
+  if (!isReason(reason)) return null;
+  const ev = item.events?.[reason];
+  const base = {
+    id: `${item.key}:${reason}`, kind: 'card' as const, key: item.key, summary: item.summary, reason, priority: REASONS[reason].priority as number, detail: null as string | null, at: item.updatedAt,
+    ...(ev?.id ? { eventId: ev.id } : {}),
+  };
   switch (reason) {
     case 'ci_failing':
       return pr && { ...base, title: `CI failing on ${prName}`, url: pr.url, detail: pr.ciNewFailures?.length ? pr.ciNewFailures.join(', ') : null };
     case 'changes_requested':
-      return pr && { ...base, title: `Changes requested on ${prName}`, url: pr.url };
+      return pr && { ...base, title: `Changes requested on ${prName}${ev?.actor ? ` by ${ev.actor}` : ''}`, url: pr.url };
     case 'ready_to_merge':
       return pr && { ...base, title: `${prName} is approved, ready to merge`, url: pr.url };
+    case 'qa_rejected':
+    case 'status_changed': {
+      const to = item.jiraStatus;
+      const by = ev?.actor ? ` by ${ev.actor}` : '';
+      return { ...base, title: reason === 'qa_rejected' ? `${item.key} sent back to ${to}${by}` : `${item.key} moved to ${to}${by}`, url: item.jiraUrl };
+    }
     case 'new_pr_comments':
     case 'new_jira_comments': {
       const source = reason === 'new_pr_comments' ? 'github' : 'jira';
@@ -38,11 +50,10 @@ function entry(item: Item, reason: string, statuses: JiraStatuses, ledger?: Ledg
       if (!cs.length) return null;
       const oldest = cs[cs.length - 1]!;
       // A Jira comment on a card in QA is the tester waiting on the
-      // developer, so it outranks other comments.
+      // developer: said in the title (the rank stays the table's).
       const qaWaiting = source === 'jira' && sameStatus(item.jiraStatus, statuses.inTest);
       return {
         ...base,
-        priority: qaWaiting ? 1 : base.priority,
         title: `${plural(cs.length, source === 'github' ? 'PR comment' : 'Jira comment')} from ${authors(cs.map(c => c.author))}${qaWaiting ? ' (QA waiting)' : ''}`,
         url: source === 'github' && pr ? pr.url : item.jiraUrl,
         detail: cs[0]!.body || null,
@@ -51,10 +62,6 @@ function entry(item: Item, reason: string, statuses: JiraStatuses, ledger?: Ledg
     }
     case 'merged_not_in_test':
       return { ...base, title: `PR merged, move ${item.key} to ${primaryStatus(statuses.inTest)}`, url: item.jiraUrl };
-    case 'missing_qa_instructions':
-      return { ...base, title: `Add QA instructions to ${item.key}`, url: item.jiraUrl };
-    case 'missing_fix_version':
-      return { ...base, title: `Set a fix version on ${item.key}`, url: item.jiraUrl };
     case 'auto_transitioned': {
       const rec = pr ? ledger?.[autoTransitionId(item.key, pr)] : undefined;
       return pr && { ...base, title: `Moved ${item.key} to ${rec?.to || primaryStatus(statuses.inTest)} after ${prName} merged`, url: item.jiraUrl, detail: rec?.wrote?.length ? `Also set: ${rec.wrote.join('; ')}` : null };
@@ -80,8 +87,8 @@ const firstSeen = (e: QueueEntry, seen: Record<string, string> | undefined): Que
   return at ? { ...e, at } : e;
 };
 
-// Highest priority first; within a priority, whoever has waited longest
-// first (entries with no timestamp last).
+// Highest rank first; within a rank, whoever has waited longest first
+// (entries with no timestamp last).
 export function buildQueue(groups: StatusGroup[], statuses: JiraStatuses, reviewRequests: ReviewRequest[] = [], unlinkedPrs: UnlinkedPr[] = [], seen?: Record<string, string>, ledger?: Ledger): QueueEntry[] {
   const out: QueueEntry[] = [];
   // The user's PRs with no card: the same PR reasons a card's PR produces,
@@ -90,7 +97,7 @@ export function buildQueue(groups: StatusGroup[], statuses: JiraStatuses, review
     if (!u.pr) continue;
     const key = `${u.repo}#${u.number}`;
     const asItem: Item = {
-      key, summary: u.title, jiraStatus: '', jiraUrl: u.url, attention: u.attention ?? [],
+      key, summary: u.title, jiraStatus: '', jiraUrl: u.url, attention: u.attention ?? [], events: u.events,
       newComments: u.newComments ?? [], comments: [], pr: u.pr, createdAt: null, updatedAt: u.updatedAt ?? null,
       daysSinceActivity: null,
     };
@@ -104,7 +111,7 @@ export function buildQueue(groups: StatusGroup[], statuses: JiraStatuses, review
     if (rr.dismissed) continue;
     out.push({
       id: `${rr.id}:review_requested`, kind: 'pr', key: rr.id, summary: rr.title, reason: 'review_requested',
-      priority: REASONS.review_requested.priority, title: `Review requested: ${rr.id} ${rr.title}${rr.author ? ` (${rr.author})` : ''}`,
+      priority: REASONS.review_requested.priority as number, title: `Review requested: ${rr.id} ${rr.title}${rr.author ? ` (${rr.author})` : ''}`,
       detail: null, url: rr.url, at: rr.requestedAt ?? rr.updatedAt,
     });
   }
@@ -125,6 +132,7 @@ export function buildQueue(groups: StatusGroup[], statuses: JiraStatuses, review
     || a.key.localeCompare(b.key));
 }
 
+// Sets needsAttention and its deprecated alias `queue` (one release).
 export const rebuildQueue = (snap: Snapshot, statuses: JiraStatuses, seen: Record<string, string> | undefined, ledger?: Ledger): void => {
-  snap.queue = buildQueue(snap.groups, statuses, snap.reviewRequests, snap.unlinkedPrs, seen, ledger);
+  snap.needsAttention = snap.queue = buildQueue(snap.groups, statuses, snap.reviewRequests, snap.unlinkedPrs, seen, ledger);
 };

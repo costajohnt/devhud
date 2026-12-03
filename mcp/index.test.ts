@@ -24,7 +24,7 @@ const FREE_PORT = await (async () => {
   return port;
 })();
 
-test('devhud-mcp lists its tools and routes todo_list / ack_card (with reason) to the state file', async () => {
+test('devhud-mcp lists its tools and routes needs_attention / todo_list / ack_card (with reason) to the state file', async () => {
   const home = mkdtempSync(join(tmpdir(), 'jd-mcp-stdio-'));
   writeFileSync(join(home, 'config.json'), JSON.stringify({
     jira: { projectKey: 'DEMO', accountId: 'me' }, github: { org: 'acme', username: 'me', repos: [] }, demo: true, port: FREE_PORT,
@@ -54,22 +54,26 @@ test('devhud-mcp lists its tools and routes todo_list / ack_card (with reason) t
   }));
   try {
     const { tools } = await client.listTools();
-    expect(tools.map(t => t.name)).toEqual(expect.arrayContaining(['todo_list', 'ack_card']));
+    expect(tools.map(t => t.name)).toEqual(expect.arrayContaining(['needs_attention', 'todo_list', 'ack_card']));
     for (const gone of ['move_card', 'unpin_card']) expect(tools.map(t => t.name)).not.toContain(gone);
     expect(Object.keys(tools.find(t => t.name === 'ack_card')!.inputSchema.properties ?? {}).sort()).toEqual(['key', 'reason']);
 
     const textOf = (r: Awaited<ReturnType<typeof client.callTool>>) => (r.content as { type: string; text: string }[])[0]!.text;
+    const attention = await client.callTool({ name: 'needs_attention', arguments: {} });
+    expect(attention.isError).toBeFalsy();
+    const list = (JSON.parse(textOf(attention)) as { needsAttention: QueueEntry[] }).needsAttention;
+    expect(list.map(e => e.reason).sort()).toEqual(['new_jira_comments', 'new_pr_comments']);
+    // The deprecated alias returns the same list under its old key.
     const todo = await client.callTool({ name: 'todo_list', arguments: {} });
     expect(todo.isError).toBeFalsy();
-    const queue = (JSON.parse(textOf(todo)) as { queue: QueueEntry[] }).queue;
-    expect(queue.map(e => e.reason).sort()).toEqual(['new_jira_comments', 'new_pr_comments']);
+    expect((JSON.parse(textOf(todo)) as { queue: QueueEntry[] }).queue).toEqual(list);
 
     const ack = await client.callTool({ name: 'ack_card', arguments: { key: 'P-1', reason: 'new_pr_comments' } });
     expect(ack.isError).toBeFalsy();
     expect(JSON.parse(textOf(ack))).toEqual({ ok: true, jiraStatus: 'In Progress' });
     const persisted = loadState(statePath).snapshot!;
     expect(persisted.groups[0]!.items[0]!.attention).toEqual(['new_jira_comments']);
-    expect(persisted.queue.map(e => e.reason)).toEqual(['new_jira_comments']);
+    expect(persisted.needsAttention.map(e => e.reason)).toEqual(['new_jira_comments']);
   } finally {
     await client.close();
   }

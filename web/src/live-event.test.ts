@@ -4,7 +4,7 @@ import type { DashboardData } from './types.js';
 
 const snap = (updatedAt: string | null, newlyDone: string[] = ['P-1']): DashboardData => ({
   updatedAt,
-  errors: { jira: null, github: null }, queue: [], reviewRequests: [],
+  errors: { jira: null, github: null }, needsAttention: [], queue: [], reviewRequests: [],
   groups: [], filed: [], unlinkedPrs: [], doneCards: [], doneTotal: 0, newlyDone, recentActivity: [],
   prLog: [],
 });

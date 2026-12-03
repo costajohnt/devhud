@@ -1,5 +1,5 @@
-import type { AutoTransitionRecord, Card, Pr, CardState, JiraStatuses, StatusNames, NewComment, PrComment, JiraComment, Item, StatusGroup } from './types.ts';
-import { STATE_REASONS } from './reasons.ts';
+import type { Ack, AttentionEvent, AutoTransitionRecord, Card, Pr, CardState, JiraStatuses, StatusNames, NewComment, PrComment, JiraComment, Item, StatusGroup } from './types.ts';
+import { REASONS, STATE_REASONS, isReason } from './reasons.ts';
 // Derived from the reason table (reasons.ts); re-exported for existing importers.
 export { STATE_REASONS };
 
@@ -21,10 +21,15 @@ const after = (ts: string | null | undefined, since: string | null | undefined):
 
 // Case-insensitive substring match — 'John' matches 'John Costa' and the
 // 'john' GitHub login, 'Rovo' matches 'Rovo (Atlassian Intelligence)'.
-const isIgnoredAuthor = (name: string | null | undefined, ignore: string[]): boolean => {
+export const isIgnoredAuthor = (name: string | null | undefined, ignore: string[]): boolean => {
   const n = (name ?? '').toLowerCase();
   return !!n && ignore.some(a => n.includes(a.toLowerCase()));
 };
+
+// GitHub App accounts ("dependabot[bot]"). Bots are never a human reviewer
+// or commenter (#173): their reviews and comments raise nothing. A bot
+// running as a plain user account needs ignoreAuthors.
+export const isBotLogin = (login: string | undefined): boolean => /\[bot\]$/i.test(login ?? '');
 
 // QA-instructions heuristic for In Test cards: a line mentioning "QA
 // instructions" / "QA test instructions" / "test instructions" anywhere in
@@ -39,32 +44,86 @@ export const hasQaInstructions = (description: string): boolean =>
 export const ciFailureIsNew = (pr: Pick<Pr, 'ciNewFailures' | 'ciBasePending'>): boolean =>
   pr.ciNewFailures ? pr.ciNewFailures.length > 0 : !pr.ciBasePending;
 
+export type Events = Record<string, AttentionEvent>;
+
+// The newest of some comments as an event: a newer comment is a new event.
+const newestComment = (cs: NewComment[]): AttentionEvent => {
+  const c = cs.reduce((a, b) => (b.createdAt ?? '') > (a.createdAt ?? '') ? b : a);
+  return { id: c.createdAt ?? '', at: c.createdAt, actor: c.author };
+};
+
 // The reasons a PR alone produces, card or no card. classifyCard and the
 // card-less PRs in buildSnapshot both use this, so the two can't drift.
-export function prAttention(pr: Pr, lastSeenPr: string | null | undefined, selfNames: Set<string>, ignoreAuthors: string[]): { attention: string[]; newComments: NewComment[] } {
+export function prAttention(pr: Pr, lastSeenPr: string | null | undefined, selfNames: Set<string>, ignoreAuthors: string[]): { attention: string[]; events: Events; newComments: NewComment[] } {
   const attention: string[] = [];
+  const events: Events = {};
+  const raise = (reason: string, e: AttentionEvent) => { attention.push(reason); events[reason] = e; };
   // Red CI that is red on the base branch too is not this PR's problem;
   // ciNewFailures is [] only when every failed check also fails there (#79).
   // Unknown flags too, except while the base branch's own CI is still running
-  // and there is no earlier verdict to go on (#86).
-  if (pr.ciStatus === 'failing' && pr.state === 'open' && ciFailureIsNew(pr)) attention.push('ci_failing');
-  // Review outcomes on an open PR are TODO items.
-  // ready_to_merge waits for green CI: not while running, not while red.
-  if (pr.state === 'open' && pr.reviewState === 'changes_requested') attention.push('changes_requested');
-  if (pr.state === 'open' && !pr.isDraft && pr.reviewState === 'approved' && pr.ciStatus === 'passing') attention.push('ready_to_merge');
+  // and there is no earlier verdict to go on (#86). The event is the failing
+  // head: a re-run failing on the same commit is not news, a new push is.
+  if (pr.ciStatus === 'failing' && pr.state === 'open' && ciFailureIsNew(pr)) raise('ci_failing', { id: pr.headSha ?? '', at: null, actor: null });
+  // Review outcomes on an open PR. ready_to_merge waits for green CI: not
+  // while running, not while red. Both are scoped to the human review behind
+  // them (bots never count, github.ts), so the user's own push never
+  // re-raises one.
+  const review = { id: pr.reviewedAt ? `${pr.reviewedBy ?? ''}@${pr.reviewedAt}` : '', at: pr.reviewedAt ?? null, actor: pr.reviewedBy ?? null };
+  if (pr.state === 'open' && pr.reviewState === 'changes_requested') raise('changes_requested', review);
+  if (pr.state === 'open' && !pr.isDraft && pr.reviewState === 'approved' && pr.ciStatus === 'passing') raise('ready_to_merge', review);
   const newComments = (pr.comments ?? [])
-    .filter(c => !selfNames.has(c.author.toLowerCase()) && !isIgnoredAuthor(c.author, ignoreAuthors) && after(c.createdAt, lastSeenPr))
+    .filter(c => !selfNames.has(c.author.toLowerCase()) && !c.isBot && !isBotLogin(c.author) && !isIgnoredAuthor(c.author, ignoreAuthors) && after(c.createdAt, lastSeenPr))
     .map(githubNewComment);
-  if (newComments.length) attention.push('new_pr_comments');
-  return { attention, newComments };
+  if (newComments.length) raise('new_pr_comments', newestComment(newComments));
+  return { attention, events, newComments };
 }
 
-// State-reason acks stay muted only while continuously true; anything
-// else in the list is dropped. Shared by cards (classifyCard) and card-less
-// PRs. Returns the visible reasons and the pruned ack list.
-export function applyAcks(attention: string[], acked: string[] | null | undefined, degraded: boolean): { visible: string[]; acked: string[] | null } {
-  const kept = (acked ?? []).filter(r => STATE_REASONS.includes(r) && (degraded || attention.includes(r)));
-  return { visible: attention.filter(r => !kept.includes(r)), acked: kept.length ? kept : null };
+// Is ISO time a after b? Parsed, since Jira and GitHub write different
+// offsets. Anything else (hand-written times) compares as strings: Date.parse
+// is lenient enough to read "T1" as a date.
+const iso = (s: string) => /^\d{4}-\d\d-\d\dT/.test(s) ? Date.parse(s) : NaN;
+const later = (a: string, b: string): boolean => {
+  const x = iso(a), y = iso(b);
+  return Number.isNaN(x) || Number.isNaN(y) ? a > b : x > y;
+};
+
+// Event-scoped acks (#172), shared by cards (classifyCard) and card-less PRs.
+// An acked state reason stays hidden while its event is the one acked. A
+// different event re-raises it, unless both times are known and the
+// current event is not newer than the acked one: a fingerprint that falls
+// back to an earlier event (the newest of two change-requesting reviewers
+// approves, so the older request decides again) is old news. An ack of ''
+// (a pre-#172 ack, or one taken when the event id was unknown) adopts the
+// current event, except one newer than the ack. Acks outlive their reason
+// clearing, so CI flapping on one commit or a re-approval of the same review
+// stays quiet; only '' acks are dropped then, matching the old "forgotten
+// once clear" rule they came from. While PR data is degraded nothing a PR
+// feeds is rewritten and those acked reasons stay hidden: stale data must not
+// re-raise or adopt anything. Jira-only reasons don't read PR data, so they
+// follow the normal rule. Junk (non-state reasons, malformed acks from a
+// hand-edited file) is dropped.
+export function applyAcks(attention: string[], events: Events, acks: Record<string, Ack> | null | undefined, prDegraded: boolean): { visible: string[]; acks: Record<string, Ack> | null } {
+  const kept: Record<string, Ack> = {};
+  for (const [r, ack] of Object.entries(acks ?? {})) {
+    if (!isReason(r) || !STATE_REASONS.includes(r) || typeof ack?.id !== 'string' || (ack.at !== null && typeof ack.at !== 'string')) continue;
+    const e = events[r];
+    if (prDegraded && REASONS[r].source !== 'jira') kept[r] = ack;
+    else if (!e) { if (ack.id) kept[r] = ack; }
+    else if (e.id === ack.id) kept[r] = ack;
+    else if (e.at && ack.at) { if (!later(e.at, ack.at)) kept[r] = ack.id ? ack : { id: e.id, at: ack.at }; }
+    else if (!ack.id) kept[r] = { id: e.id, at: e.at ?? ack.at };
+  }
+  return { visible: attention.filter(r => !Object.hasOwn(kept, r)), acks: Object.keys(kept).length ? kept : null };
+}
+
+// qa_rejected / status_changed from the card's stored status event
+// (refresh.ts detectStatusChanges). Event reasons, not conditions: shown
+// until acked or until the card's next status change replaces the event.
+export function statusAttention(cs: CardState): { attention: string[]; events: Events } {
+  const e = cs.statusEvent;
+  if (!e) return { attention: [], events: {} };
+  const reason = e.qaRejected ? 'qa_rejected' : 'status_changed';
+  return { attention: [reason], events: { [reason]: { id: e.id, at: e.at, actor: e.actor } } };
 }
 
 // How long per-card state survives unseen (refresh.ts prunes after this), and
@@ -73,6 +132,9 @@ export const CARD_STATE_RETENTION_DAYS = 90;
 
 export interface ClassifyResult {
   attention: string[];
+  events: Events;
+  // Quiet card flags (Item.flags): never in Needs Attention.
+  flags: string[];
   newComments: NewComment[];
 }
 
@@ -105,12 +167,14 @@ export function classifyCard({ card, pr, cs, statuses, username, usernames, igno
   // Injectable clock for the reachedTestAt stamp below.
   now?: string;
   // True when this refresh's PR data is degraded (GitHub fetch or enrichment
-  // errors). Both state-based reasons derive from PR data, so pruning acks
-  // against a degraded view would wipe them and put the reason back on
-  // the TODO queue on the next healthy refresh.
+  // errors). Ack ids are mostly PR events, so rewriting acks against a
+  // degraded view would drop them and put the reason back in Needs
+  // Attention on the next healthy refresh.
   prDegraded?: boolean;
 }): ClassifyResult {
   const attention: string[] = [];
+  const events: Events = {};
+  const raise = (reason: string, e: AttentionEvent) => { attention.push(reason); events[reason] = e; };
   const newComments: NewComment[] = [];
   // Build the set of "self" usernames once. Single-identity configs and all
   // existing callers pass only `username`; multi-identity configs also pass
@@ -121,8 +185,12 @@ export function classifyCard({ card, pr, cs, statuses, username, usernames, igno
   if (pr) {
     const p = prAttention(pr, cs.lastSeenPr, selfNames, ignoreAuthors);
     attention.push(...p.attention);
+    Object.assign(events, p.events);
     newComments.push(...p.newComments);
   }
+  const st = statusAttention(cs);
+  attention.push(...st.attention);
+  Object.assign(events, st.events);
 
   // The developer's own latest tracker comment is an implicit watermark
   // alongside the explicit ack: replying is the resolution of "somebody is
@@ -137,10 +205,10 @@ export function classifyCard({ card, pr, cs, statuses, username, usernames, igno
     if (c.authorId === card.myAccountId && c.createdAt && (!seenJira || c.createdAt > seenJira)) seenJira = c.createdAt;
   }
   const jiraNew = (card.comments ?? []).filter(c =>
-    c.authorId !== card.myAccountId && !isIgnoredAuthor(c.author, ignoreAuthors) && after(c.createdAt, seenJira));
+    c.authorId !== card.myAccountId && !c.automation && !isIgnoredAuthor(c.author, ignoreAuthors) && after(c.createdAt, seenJira)).map(jiraNewComment);
   if (jiraNew.length) {
-    attention.push('new_jira_comments');
-    newComments.push(...jiraNew.map(jiraNewComment));
+    raise('new_jira_comments', newestComment(jiraNew));
+    newComments.push(...jiraNew);
   }
 
   // Stamp before the merged rule reads it. Done cards never reach
@@ -158,14 +226,14 @@ export function classifyCard({ card, pr, cs, statuses, username, usernames, igno
   // lost its reachedTestAt, and its months-old merge is not news.
   const recentMerge = !pr?.mergedAt || Date.parse(now) - Date.parse(pr.mergedAt) < CARD_STATE_RETENTION_DAYS * 86_400_000;
   if (pr?.state === 'merged' && recentMerge && isPreTest(card, statuses) && !reachedTestSinceMerge(cs, pr)) {
-    attention.push('merged_not_in_test');
+    raise('merged_not_in_test', { id: `${pr.repo}#${pr.number}`, at: pr.mergedAt, actor: null });
   }
 
   // Auto-transition outcomes (writeback.ts autoTransitionMergedCards, #175).
   // The caller passes the record only while autoTransitionMerged is on.
   const rec = autoTransition;
-  let event: string | null = null;
   if (rec && pr) {
+    const id = autoTransitionId(card.key, pr);
     const inTest = sameStatus(card.status, statuses.inTest);
     // The record is mutated in place (persisted with state, like cs).
     if (inTest) rec.seenInTest = true;
@@ -177,56 +245,38 @@ export function classifyCard({ card, pr, cs, statuses, username, usernames, igno
       // two refreshes is never seen. Records from before #175 carry no pr
       // and are not news.
       const stale = Date.parse(now) - Date.parse(rec.at) > AUTO_TRANSITIONED_FYI_DAYS * 86_400_000;
-      if (rec.pr && inTest && !rec.leftTest && !stale) attention.push('auto_transitioned');
+      if (rec.pr && inTest && !rec.leftTest && !stale) raise('auto_transitioned', { id, at: rec.at, actor: 'devhud' });
     } else if (!rec.skipped && !rec.readBackPending) {
       // A decision: a readiness block or the multi-PR label while the merge
       // is still unhandled; a POSTed move that failed or read back as some
       // other status while the card has not reached In Test (merged_not_in_
       // test may be gone: the card can sit in a post-test status). A skip
-      // (a human moved the card first) needs nothing.
+      // (a human moved the card first) needs nothing. The event is the
+      // ledger entry plus the failure kind: another merged PR or a
+      // different failure re-raises an acked decision.
       const posted = rec.from !== undefined;
       if (posted ? !inTest && !rec.seenInTest : attention.includes('merged_not_in_test')) {
-        attention.push(rec.multiPr ? 'merged_multi_pr' : 'auto_transition_blocked');
-        event = `${autoTransitionId(card.key, pr)}|${rec.multiPr ? 'multi-pr' : failureKind(rec.error)}`;
+        raise(rec.multiPr ? 'merged_multi_pr' : 'auto_transition_blocked',
+          { id: `${id}|${rec.multiPr ? 'multi-pr' : failureKind(rec.error)}`, at: rec.at, actor: 'devhud' });
       }
     }
   }
-  // Event-scoped acks for the two decision reasons: an ack covers the event
-  // it was shown for, and a different one (another merged PR, a different
-  // failure) re-raises even though the reason never cleared. Not while PR
-  // data is degraded, same as ack pruning below.
-  if (!prDegraded && event !== (cs.autoTransitionEvent ?? null)) {
-    const kept = (cs.ackedReasons ?? []).filter(r => r !== 'merged_multi_pr' && r !== 'auto_transition_blocked');
-    cs.ackedReasons = kept.length ? kept : null;
-    cs.autoTransitionEvent = event;
+
+  // Hand-off gaps on an In Test card: quiet flags on the card, not Needs
+  // Attention (#173), since auto-transition fills both at merge time (#175).
+  const flags: string[] = [];
+  if (sameStatus(card.status, statuses.inTest)) {
+    if (!hasQaInstructions(card.description ?? '')) flags.push('missing_qa_instructions');
+    if (!(card.fixVersions ?? []).length) flags.push('missing_fix_version');
   }
 
-  // An In Test card without QA instructions is invisible to QA: nudge the
-  // developer to add them before a tester picks the card up. Jira-derived,
-  // so it stays valid even when PR data is degraded.
-  if (sameStatus(card.status, statuses.inTest) && !hasQaInstructions(card.description ?? '')) {
-    attention.push('missing_qa_instructions');
-  }
-
-  // Same hand-off gap, other half: a card that reaches QA with no fix version
-  // is missing from the release notes and gives the tester nothing to target.
-  if (sameStatus(card.status, statuses.inTest) && !(card.fixVersions ?? []).length) {
-    attention.push('missing_fix_version');
-  }
-
-  // Ack suppression: an acknowledged state-based reason stays muted for as
-  // long as it remains continuously true. Once a reason clears, its ack is
-  // forgotten — a recurrence is a new event and re-triggers the reason.
-  // Skipped while PR data is degraded (see prDegraded above). Filtering
-  // against STATE_REASONS also drops junk entries (hand-edited state files)
-  // that would otherwise mute comment attention forever. cs is mutated in
-  // place; the caller persists card state after the refresh, same as the
-  // celebration bookkeeping in buildSnapshot.
-  const { visible, acked } = applyAcks(attention, cs.ackedReasons, prDegraded);
-  cs.ackedReasons = acked;
+  // cs is mutated in place; the caller persists card state after the
+  // refresh, same as the celebration bookkeeping in buildSnapshot.
+  const { visible, acks } = applyAcks(attention, events, cs.acks, prDegraded);
+  cs.acks = acks;
 
   newComments.sort((a, b) => (b.createdAt ?? '').localeCompare(a.createdAt ?? ''));
-  return { attention: visible, newComments };
+  return { attention: visible, events: Object.fromEntries(visible.map(r => [r, events[r]!])), flags, newComments };
 }
 
 // Every Jira status name — configured or fetched — is free text an admin can
@@ -292,21 +342,23 @@ export const isInReview = (status: string | undefined, statuses: JiraStatuses | 
 // *category*, not one hard-coded name: 'Assigned' is a To Do status, 'Canceled'
 // is a Done status, and neither equals the configured todo/done name. Fixtures
 // and configs without a category fall back to the exact-name comparison.
-export const isCanceled = (card: Card, statuses: JiraStatuses): boolean =>
+type StatusOf = Pick<Card, 'status' | 'statusCategory'>;
+
+export const isCanceled = (card: StatusOf, statuses: JiraStatuses): boolean =>
   sameStatus(card.status, statuses.canceled ?? 'Canceled');
 
 // Name-only, not category: Jira files Blocked under the same 'indeterminate'
 // category as In Progress, so the status name is the only signal. Same
 // optional-config pattern as canceled/review.
-export const isBlocked = (card: Card, statuses: JiraStatuses): boolean =>
+export const isBlocked = (card: StatusOf, statuses: JiraStatuses): boolean =>
   sameStatus(card.status, statuses.blocked ?? 'Blocked');
 
-export const isTodo = (card: Card, statuses: JiraStatuses): boolean =>
+export const isTodo = (card: StatusOf, statuses: JiraStatuses): boolean =>
   card.statusCategory === 'new' || sameStatus(card.status, statuses.todo);
 
 // Completion is the Jira Done category, minus Canceled (which lives in the Done
 // category but is an abandonment, not a completion — see isCanceled).
-export const isDone = (card: Card, statuses: JiraStatuses): boolean =>
+export const isDone = (card: StatusOf, statuses: JiraStatuses): boolean =>
   !isCanceled(card, statuses) && (card.statusCategory === 'done' || sameStatus(card.status, statuses.done));
 
 // Pre-test statuses: the configured In Progress status (default 'In
@@ -319,7 +371,7 @@ export const isDone = (card: Card, statuses: JiraStatuses): boolean =>
 // with renamed statuses set jira.statuses.inProgress / review.
 // Used by both the merged_not_in_test rule and autoTransitionMergedCards so
 // the flag and the write can't disagree.
-export const isPreTest = (card: Pick<Card, 'status' | 'statusCategory'>, statuses: JiraStatuses): boolean => {
+export const isPreTest = (card: StatusOf, statuses: JiraStatuses): boolean => {
   if (card.statusCategory === 'new' || card.statusCategory === 'done') return false;
   if (sameStatus(card.status, statuses.todo) || sameStatus(card.status, statuses.inTest) || sameStatus(card.status, statuses.done)) return false;
   return sameStatus(card.status, statuses.inProgress ?? 'In Progress') || isInReview(card.status, statuses);

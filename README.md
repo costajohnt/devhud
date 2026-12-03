@@ -1,10 +1,10 @@
 # devhud
 
-A heads-up display for your in-flight work across Jira and GitHub. It watches your cards and their linked PRs and keeps a prioritized TODO list of everything that needs you: a reviewer's comment, a Jira question from QA, red CI, requested changes, an approved PR waiting to be merged, a merged PR whose card never moved. Handle one, mark it done, and the next one is on top.
+A heads-up display for your in-flight work across Jira and GitHub. It watches your cards and their linked PRs and keeps a ranked Needs Attention list of every event that needs you: requested changes, QA sending a card back, red CI, a reviewer's comment, a Jira question from QA, an approved PR waiting to be merged, someone else moving your card, a merged PR whose card never moved. Handle one, mark it done, and the next one is on top; it only comes back if something newer happens.
 
-Runs locally: a Node server (port 3010 by default) serves a Preact SPA, plus a CLI and an MCP server so an agent can work the same queue.
+Runs locally: a Node server (port 3010 by default) serves a Preact SPA, plus a CLI and an MCP server so an agent can work the same list.
 
-![TODO queue: ranked entries with P1/P2 priority badges, each naming the card, what happened, how long it has waited, and Open/Done buttons.](docs/images/todo.jpg)
+![Needs Attention (shown under its earlier name, TODO): ranked entries with priority badges, each naming the card, what happened, how long it has waited, and Open/Done buttons.](docs/images/todo.jpg)
 
 See [docs/API.md](docs/API.md) for the full HTTP API reference and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the module map, data flow, and design decisions.
 
@@ -22,22 +22,28 @@ Charts and the Recent Activity feed round out the board with PR lifecycle trends
 
 ## Features
 
-- **TODO queue**: the top of the page. One entry per thing that needs you, across every in-flight card, ranked:
-  - **P1**: CI failing on your PR (only checks not already red on the base branch), changes requested by a reviewer, or a new Jira comment on a card that is in QA (the tester is waiting on you).
-  - **P2**: someone requested your review on their PR (directly or via your team), new PR comments (issue comments, inline review comments, review summaries), new Jira comments, a merged PR whose card is not in test yet.
-  - **P3**: an approved PR with green CI (not pending) ready to merge, a card in test with no QA instructions or fix version.
+- **Needs Attention**: the top of the page (called TODO before #172). One entry per event that needs you, across every in-flight card, ranked (the rules live in one table, `server/reasons.ts`):
+  1. Changes requested on your PR, or QA sending the card back (someone else moved it from In Test or Done to a pre-test or To Do status).
+  2. CI failing on the PR head (only checks not already red on the base branch).
+  3. A new human comment on the PR (issue comments, inline review comments, review summaries) or the Jira card, or someone requesting your review on their PR (directly or via your team). A Jira comment on a card in test says "(QA waiting)".
+  4. An approved PR with green CI (not pending): ready to merge.
+  5. A Jira status change made by someone else.
+  6. A decision an automatic action left: a merged PR whose card is not in test yet, or an auto-transition that was blocked or found other PRs still open (see `autoTransitionMerged`).
+  7. FYI: devhud moved the card to In Test.
+
+  Never raised: your own comments, pushes and transitions; bots (GitHub `[bot]` accounts) and Jira automation (app accounts such as Automation for Jira); CI that is pending or just started; anyone in `ignoreAuthors`. A card in test with no QA instructions or fix version gets a quiet pill on the card instead of an entry.
 
   Your own open PRs with no Jira card get the same PR entries (CI, requested changes, comments, ready to merge), keyed by `owner/repo#n`.
 
-  Within a priority, whatever has waited longest is first. **Open** takes you to the PR or card; **Done** dismisses that one entry and leaves the card's others. Entries also clear on their own when the underlying thing does (CI goes green, you reply on the Jira card, the PR merges, you submit the review). A dismissed review request comes back if the PR changes again. The tab title shows the count, and the 🔕 bell turns on a desktop notification for each new entry. `devhud todo` and the `todo_list` MCP tool read the same queue.
+  Within a rank, whatever has waited longest is first. **Open** takes you to the PR or card; clicking the entry opens the card and scrolls to it in its status group, where it is marked with a red dot. **Done** dismisses that one entry and leaves the card's others; it comes back only when a newer event of the same kind arrives (another failing push, a new review, a newer comment, another status change), not while the same one is still true. Entries also clear on their own when the underlying thing does (CI goes green, you reply on the Jira card, the PR merges, you submit the review). A dismissed review request comes back if the PR changes again. The tab title shows the count, and the 🔕 bell turns on a desktop notification for each new entry. `devhud attention` and the `needs_attention` MCP tool read the same list. `devhud todo`, the `todo_list` tool and the payload's `queue` key are deprecated aliases kept for one release.
 - **Live updates**: the server refreshes Jira/GitHub on its own schedule (`refreshIntervalSeconds` in `config.json`, default 120) and pushes every new snapshot to open tabs over Server-Sent Events (`GET /api/events`) — leave it on a screen and it stays current, no clicking refresh, and N open tabs still cost one API sweep. Acks in one tab appear in every other tab immediately.
-- **Status groups**: one group per Jira status, ordered by `jira.statusOrder` (default New, To Do, Assigned, In Progress, Code Review, In Review, In Test, Blocked, Need Info). Statuses not in the list follow it alphabetically. Each card shows its key, title, fix version and a compact PR badge (draft/open/merged, CI, review). Grouping is the card's Jira status and nothing else; the TODO queue is where the attention signals live.
-- **Attention pills**: a card with a queue reason (CI failing, a merged PR whose card isn't yet In Test/Done, new comments, missing QA instructions or fix version) wears a pill on its row. Pills never move a card.
+- **Status groups**: one group per Jira status, ordered by `jira.statusOrder` (default New, To Do, Assigned, In Progress, Code Review, In Review, In Test, Blocked, Need Info). Statuses not in the list follow it alphabetically. Each card shows its key, title, fix version and a compact PR badge (draft/open/merged, CI, review). Grouping is the card's Jira status and nothing else; a card with a Needs Attention entry stays in its group, tinted and marked with a red dot.
+- **Pills**: a card wears a pill for red CI, new comments, or (quietly, no entry) missing QA instructions or fix version. Pills never move a card.
 - **Charts**: a Monthly Activity line chart (Opened/Merged/Closed) and a Top Repos stacked bar chart (Active/Merged/Closed), built from the full PR lifecycle log.
 - **Activity groups**: a Recent Activity feed grouped by Merged, Closed, and Comments over the last 7 days.
 - **Demo mode**: canned data through the real pipeline, no credentials or network calls required.
 - **Celebration**: confetti and a toast the first time one of your cards is observed reaching Done in Jira (a merged PR only means the code is ready for QA, so it is not celebrated).
-- **Attention notifications** (opt-in): toggle the 🔕 bell in the header to get a desktop notification for each new TODO entry. Only fires while the tab is hidden — a board you're looking at already shows the card — and never replays what was already there when the page loaded. Off until you turn it on, and the browser's permission prompt appears on that click rather than at page load.
+- **Attention notifications** (opt-in): toggle the 🔕 bell in the header to get a desktop notification for each new Needs Attention entry. Only fires while the tab is hidden — a board you're looking at already shows the card — and never replays what was already there when the page loaded. Off until you turn it on, and the browser's permission prompt appears on that click rather than at page load.
 - **Write-back** (opt-in, off by default): transition a Jira card, comment on a card, or comment on a PR via the CLI or MCP tools, and optionally move cards whose PR merged to In Test automatically (`autoTransitionMerged`). See the Write-back section below.
 
 ## Demo mode
@@ -52,7 +58,7 @@ From npm (Node >= 22.18):
 npm i -g devhud
 devhud init        # asks for Jira/GitHub details, writes ~/.devhud/config.json (mode 600)
 devhud serve       # http://localhost:3010
-devhud todo        # the same TODO list in the terminal
+devhud attention   # the same Needs Attention list in the terminal
 claude mcp add devhud --scope user -- devhud-mcp   # optional: let Claude work the list
 ```
 
@@ -77,7 +83,7 @@ devhud init --from-env
 
 ```bash
 devhud refresh --json   # fetches once; errors name the failing source
-devhud todo --json      # the prioritized queue, one entry per thing waiting on you
+devhud attention --json # the ranked list, one entry per thing waiting on you
 devhud serve            # optional: dashboard + background refresh on :3010
 ```
 
@@ -177,12 +183,12 @@ port, commands go through its HTTP API; otherwise they operate directly on
 was used is printed to stderr.
 
 ```bash
-node server/cli.ts todo                  # the prioritized TODO queue
+node server/cli.ts attention             # the ranked Needs Attention list
 node server/cli.ts status                # cards grouped by Jira status
 node server/cli.ts status --json         # full snapshot
 node server/cli.ts refresh               # fetch fresh data, then show status
 node server/cli.ts ack PROJ-123          # clear attention flags on a card
-node server/cli.ts ack PROJ-123 new_pr_comments  # dismiss one TODO entry
+node server/cli.ts ack PROJ-123 new_pr_comments  # dismiss one Needs Attention entry
 node server/cli.ts ack acme/api#12 review_requested  # dismiss a review request
 node server/cli.ts ack acme/api#7 new_pr_comments    # same for a PR with no card
 node server/cli.ts serve                 # run the server in the foreground
@@ -231,10 +237,10 @@ Or add it directly to `.mcp.json`:
 
 Tools exposed:
 
-- `todo_list`: the ranked TODO queue, the main tool. Each entry has a url to act on and a `reason`; dismiss one with `ack_card` and that reason.
+- `needs_attention`: the ranked Needs Attention list, the main tool. Each entry has a url to act on and a `reason`; dismiss one with `ack_card` and that reason. `todo_list` is a deprecated alias (same list, under `queue`).
 - `board_status`: the full current board snapshot (same payload as `GET /api/data`).
 - `refresh`: fetch fresh Jira/GitHub data and return a summary (per-status card counts, errors, newly Done cards).
-- `ack_card`: acknowledge a card's attention flags, or with `reason` dismiss one TODO entry (PR-only entries take the PR ref, `owner/repo#n`).
+- `ack_card`: acknowledge a card's attention flags, or with `reason` dismiss one Needs Attention entry (PR-only entries take the PR ref, `owner/repo#n`).
 - `card_comments`: one card's comment history and unseen comments.
 - `transition_card`, `comment_card`, `comment_pr`: write-back tools — see the Write-back section below. Their descriptions instruct Claude to draft the content, show it to you, and only call the tool after you approve it in conversation.
 
@@ -254,9 +260,9 @@ devhud can optionally *write* to Jira and GitHub — transition a card's status,
   - Right before each move it re-reads the card's live status from Jira. If someone moved the card since the last refresh (to Done, back to To Do, or anywhere else), it leaves the card alone and remembers that, so it does not try again. If that status check itself fails (network error, Jira 5xx), nothing is written and the card is checked again next tick.
   - It fires at most once per merged PR. A failed attempt is not retried every tick.
   - It never re-flags a card that QA sent back after the card had reached In Test.
-  - It leaves a card labelled `autoTransition.multiPrLabel` (default `multi-pr`) where it is and asks "PR merged on KEY, other PRs still open?" in the TODO queue instead.
-  - It makes the card ready first, deciding from the live card. No Fix Version: it sets one from `autoTransition.fixVersionByBaseBranch` using the PR's base branch. No QA instructions block: it appends one to the description (after a divider, existing text untouched), from `autoTransition.qaTemplate` or else the PR body and link. If either cannot be built (no mapping for the branch, no template and an empty PR body, a template that renders empty) it writes nothing and does not move the card. If a write fails it stops there (a Fix Version that already landed stays) and does not move the card. Either way the TODO queue shows "KEY not moved to In Test: needs a decision" with the reason. A blocked card is retried only once what blocked it changes (you set the Fix Version or add the QA block yourself, remove the label, the PR body or the mapping changes), never every tick on an unchanged card; a failed write (a Jira error) is also retried once a day. Acking "needs a decision" or "other PRs still open?" mutes that one event: another merged PR or a different failure raises it again.
-  - After the move it reads the status back, and only counts it as done when Jira reports In Test (if the read itself fails, it reads once more next tick, and counts the move if the card has since been seen In Test or its changelog shows it entering In Test). A successful move shows "Moved KEY to In Test after repo#n merged" in the TODO queue during the card's first stay In Test, for a week at most; ack it to dismiss. A failed transition or a different read-back status (say a workflow post-function moved it to Ready for Release) shows as "needs a decision" until the card is seen In Test, and is not retried. With `autoTransitionMerged` off none of these items show.
+  - It leaves a card labelled `autoTransition.multiPrLabel` (default `multi-pr`) where it is and asks "PR merged on KEY, other PRs still open?" in Needs Attention instead.
+  - It makes the card ready first, deciding from the live card. No Fix Version: it sets one from `autoTransition.fixVersionByBaseBranch` using the PR's base branch. No QA instructions block: it appends one to the description (after a divider, existing text untouched), from `autoTransition.qaTemplate` or else the PR body and link. If either cannot be built (no mapping for the branch, no template and an empty PR body, a template that renders empty) it writes nothing and does not move the card. If a write fails it stops there (a Fix Version that already landed stays) and does not move the card. Either way Needs Attention shows "KEY not moved to In Test: needs a decision" with the reason. A blocked card is retried only once what blocked it changes (you set the Fix Version or add the QA block yourself, remove the label, the PR body or the mapping changes), never every tick on an unchanged card; a failed write (a Jira error) is also retried once a day. Acking "needs a decision" or "other PRs still open?" mutes that one event: another merged PR or a different failure raises it again.
+  - After the move it reads the status back, and only counts it as done when Jira reports In Test (if the read itself fails, it reads once more next tick, and counts the move if the card has since been seen In Test or its changelog shows it entering In Test). A successful move shows "Moved KEY to In Test after repo#n merged" in Needs Attention during the card's first stay In Test, for a week at most; ack it to dismiss. A failed transition or a different read-back status (say a workflow post-function moved it to Ready for Release) shows as "needs a decision" until the card is seen In Test, and is not retried. With `autoTransitionMerged` off none of these items show.
 
   Leave it off and nothing in devhud writes to Jira or GitHub on a timer.
 - All three write paths (the CLI, the MCP tools, and `POST /api/write` itself) funnel through the same `performWrite()` function (`server/writeback.ts`), so the gate and the "refresh the board after a successful write" behavior can't drift between them. See [docs/API.md](docs/API.md#post-apiwrite) for the endpoint and gate semantics in full.
@@ -272,7 +278,7 @@ What this protects against: other OS users on the machine, and processes or cont
 - `GET /api/data` returns the last snapshot from memory.
 - `GET /api/events` is a Server-Sent Events stream: the current snapshot on connect, then a new one after every refresh, action and successful write.
 - `POST /api/refresh` fetches fresh Jira/GitHub data (or demo data) and rebuilds the snapshot.
-- `POST /api/action` acknowledges a card, or one TODO entry on it.
+- `POST /api/action` acknowledges a card, or one Needs Attention entry on it.
 - `POST /api/write` (gated, off by default) transitions a card, comments on a card, or comments on a PR.
 
 Acknowledgements are stored locally in `data/state.json`. Jira and GitHub are read-only unless you've explicitly enabled write-back.
@@ -283,7 +289,7 @@ Acknowledgements are stored locally in `data/state.json`. Jira and GitHub are re
 - Group order comes from `jira.statusOrder`, default New, To Do, Assigned, In Progress, Code Review, In Review, In Test, Blocked, Need Info. Unlisted statuses go after the listed ones, alphabetically.
 - Status names are compared case-insensitively and ignoring surrounding whitespace, since a Jira status name is free text an admin can re-case. Two cards whose statuses differ only in case share a group, labelled with the `jira.statusOrder` spelling when the status is listed there.
 - The detail panel offers **Acknowledge** only on a card with something to acknowledge (an attention reason or unread comments).
-- To Do cards with no PR and Blocked cards are grouped but never raise TODO entries, as before.
+- To Do cards with no PR and Blocked cards are grouped and raise only a status change made by someone else.
 
 ## Upgrading an existing checkout
 
@@ -296,8 +302,13 @@ npm run build                                         # only if you npm-linked t
 
 After upgrading, reload any open dashboard tabs and restart MCP clients
 (Claude sessions using `devhud-mcp`). Releases sometimes change the snapshot
-shape (the switch from buckets to status groups did), and an old tab or MCP
-process keeps running the code it loaded.
+shape (the switch from buckets to status groups did, and #172 renamed `queue`
+to `needsAttention`), and an old tab or MCP process keeps running the code it
+loaded.
+
+Acks made before #172 carry over: each stays muted until a newer event of its
+kind arrives. Status changes are tracked from the first refresh after the
+upgrade, so nothing that happened before it raises.
 
 `data/state.json` is gitignored, so it is per-machine and a pull never touches
 it. Most changes need nothing more than the above. When one *does* need a

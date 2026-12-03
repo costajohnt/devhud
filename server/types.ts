@@ -135,6 +135,9 @@ export interface JiraComment {
   authorId?: string;
   body: string;
   createdAt: string | null;
+  // Posted by a Jira app (accountType 'app', e.g. Automation for Jira):
+  // tracker automation never raises Needs Attention (#173).
+  automation?: boolean;
 }
 
 export interface Card {
@@ -170,6 +173,9 @@ export interface PrComment {
   author: string;
   body: string;
   createdAt: string | null | undefined;
+  // A GitHub bot account (user type Bot, or a [bot] login): never a human
+  // waiting on a reply (#173). Copilot comments as "Copilot", type Bot.
+  isBot?: boolean;
 }
 
 export interface Pr {
@@ -198,6 +204,13 @@ export interface Pr {
   // previous verdict over; with none to carry, classify does not flag (#86).
   ciBasePending?: boolean;
   reviewState: ReviewState;
+  // The human review behind reviewState (newest change request, or newest
+  // approval), set by enrichPr: the event a changes_requested or
+  // ready_to_merge ack is scoped to. Absent when unknown (older lastPrs).
+  reviewedAt?: string;
+  reviewedBy?: string;
+  // Head commit SHA: the event a ci_failing ack is scoped to.
+  headSha?: string;
   isDraft?: boolean;
   comments: PrComment[];
   // Set once enrichPr has filled comments/reviewState. refresh() reuses a
@@ -245,6 +258,26 @@ export interface PrRef {
   isDraft?: boolean;
 }
 
+// The event behind one attention reason (#172/#173): id is its fingerprint
+// (an ack records it, and the reason stays hidden until a newer event brings
+// a different id), at and actor say when and who, where known. Shaped so a
+// card can show its latest event (#174).
+export interface AttentionEvent {
+  id: string;
+  at: string | null;
+  actor: string | null;
+}
+
+// An ack (CardState.acks): the event id it was taken at, and that event's
+// time, or the data horizon when the event's time (or the event) was not
+// known. A different event re-raises only if it is not older than this, so
+// a fingerprint that falls back to an earlier event (the newest of two
+// change-requesting reviewers approves) does not bring back old news.
+export interface Ack {
+  id: string;
+  at: string | null;
+}
+
 export interface Item {
   key: string;
   summary: string;
@@ -252,6 +285,12 @@ export interface Item {
   jiraUrl: string;
   fixVersions?: string[];
   attention: string[];
+  // The event behind each visible attention reason. Optional: absent in
+  // snapshots persisted before #172.
+  events?: Record<string, AttentionEvent>;
+  // Quiet card flags ('missing_qa_instructions', 'missing_fix_version'):
+  // shown on the card, never in Needs Attention. Optional like events.
+  flags?: string[];
   newComments: NewComment[];
   comments: NewComment[];
   pr: PrRef | null;
@@ -283,7 +322,7 @@ export interface ReviewRequest {
   dismissed: boolean;
 }
 
-// One entry in the TODO queue (server/queue.ts): a single pending thing on
+// One Needs Attention entry (server/queue.ts): a single pending thing on
 // one card, e.g. CI failing or unread PR comments. id is `${key}:${reason}`.
 export interface QueueEntry {
   id: string;
@@ -293,8 +332,8 @@ export interface QueueEntry {
   key: string;
   summary: string;
   reason: string;
-  // 1 = blocking someone or broken, 2 = waiting on a reply, 3 = housekeeping.
-  priority: 1 | 2 | 3;
+  // The reason's rank in REASONS (server/reasons.ts), 1 = most urgent.
+  priority: number;
   title: string;
   // Extra context: the failing checks, or the newest unread comment.
   detail: string | null;
@@ -305,10 +344,13 @@ export interface QueueEntry {
   // when the entry first appeared (State.queueSeen), else the card's last
   // update.
   at: string | null;
+  // The event behind the entry (AttentionEvent.id), when it has one: a
+  // newer event on an entry that never left is news to notify about.
+  eventId?: string;
 }
 
-// One of the user's open PRs that no card links to. It still feeds the
-// TODO queue (kind 'pr', key "owner/repo#n") from its own PR reasons.
+// One of the user's open PRs that no card links to. It still feeds Needs
+// Attention (kind 'pr', key "owner/repo#n") from its own PR reasons.
 export interface UnlinkedPr {
   repo: string;
   number: number;
@@ -317,6 +359,7 @@ export interface UnlinkedPr {
   state: string;
   // Optional: absent in snapshots persisted before the queue covered them.
   attention?: string[];
+  events?: Record<string, AttentionEvent>;
   newComments?: NewComment[];
   pr?: PrRef;
   updatedAt?: string | null;
@@ -373,8 +416,11 @@ export interface Snapshot {
   // Every active (not Done, not Canceled) card, one group per Jira status.
   // Snapshots persisted with the old `buckets` are rebuilt by migrateSnapshot.
   groups: StatusGroup[];
-  // Ranked TODO queue derived from groups (server/queue.ts). Absent in
-  // snapshots persisted before it existed; migrateSnapshot backfills [].
+  // Ranked Needs Attention list derived from groups (server/queue.ts).
+  // Absent in older snapshots; migrateSnapshot backfills [].
+  needsAttention: QueueEntry[];
+  // Deprecated duplicate of needsAttention (its pre-#172 name), kept for
+  // one release so existing API consumers keep working.
   queue: QueueEntry[];
   // Open PRs requesting this user's review. Absent in older snapshots;
   // migrateSnapshot backfills [].
@@ -399,10 +445,16 @@ export interface Snapshot {
 export interface CardState {
   lastSeenPr: string | null;
   lastSeenJira: string | null;
-  // State-based attention reasons (STATE_REASONS in classify.ts) the user
-  // acknowledged; classifyCard mutes and prunes these — see the comment
-  // there. Optional: absent in pre-existing state files.
-  ackedReasons?: string[] | null;
+  // Acked state reasons (STATE_REASONS), each with the event it was acked
+  // at: the reason stays hidden until a newer event (applyAcks in
+  // classify.ts). An id of '' adopts the current event, unless that event is
+  // newer than the ack's time: what a pre-#172 ackedReasons entry loads as,
+  // and what an ack of an event with no known id records. Optional: absent
+  // until the first ack.
+  acks?: Record<string, Ack> | null;
+  // When reading this card's changelog last failed (refresh.ts
+  // detectStatusChanges): it is retried at most once an hour.
+  statusReadFailedAt?: string | null;
   // Last refresh at which the card was seen In Test or in Done (ISO time).
   // merged_not_in_test is suppressed when this is at or after the PR's
   // mergedAt: the card already went through QA for that merge, so being back
@@ -413,11 +465,21 @@ export interface CardState {
   // CARD_STATE_RETENTION_DAYS are pruned (refresh.ts). Optional: absent in
   // older state files, stamped on the next refresh.
   lastSeenAt?: string | null;
-  // The auto-transition event (ledger id + error) merged_multi_pr or
-  // auto_transition_blocked last showed for. An ack of either reason holds
-  // only for that event: when it changes (another PR merges, a retry fails
-  // differently) classifyCard drops the ack. Optional: absent until set.
-  autoTransitionEvent?: string | null;
+  // The card's Jira status as of the last refresh whose Jira fetch answered
+  // (refresh.ts detectStatusChanges). A different status on the next fetch
+  // is a status change, and only then is the changelog read to learn who
+  // made it. Optional: absent until the card is first fetched.
+  seenStatus?: Pick<Card, 'status' | 'statusCategory'>;
+  // The latest status change, while it was made by someone else (null once
+  // the user, automation or devhud moves the card): raises qa_rejected
+  // (from In Test or Done back to a pre-test status) or status_changed.
+  statusEvent?: StatusEvent | null;
+}
+
+export interface StatusEvent extends AttentionEvent {
+  from: string;
+  to: string;
+  qaRejected: boolean;
 }
 
 // One auto-transition attempt, keyed in State.autoTransitioned by
@@ -516,8 +578,8 @@ export interface State {
   // Seen-comment horizon and acked reasons for the user's own card-less
   // PRs, keyed by "owner/repo#n" (the card equivalent is CardState). Pruned
   // to the open card-less PRs on each refresh that fetched their repo.
-  ownPrs?: Record<string, { lastSeenPr: string | null; ackedReasons?: string[] | null }>;
-  // When each state-reason queue entry (QueueEntry.id, e.g.
+  ownPrs?: Record<string, { lastSeenPr: string | null; acks?: Record<string, Ack> | null }>;
+  // When each state-reason entry (QueueEntry.id, e.g.
   // "KEY-1:ci_failing" or "owner/repo#n:ready_to_merge") first appeared,
   // used as its `at` so "waiting" counts from the reason, not the card's
   // last edit. Stamped with the refresh time on first sighting; dropped once
