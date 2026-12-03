@@ -219,37 +219,6 @@ test('transition --json in direct mode against demo config returns the stub-succ
   expect(JSON.parse(out)).toEqual({ ok: true, demo: true, message: 'demo mode: write-back is a no-op (nothing real to write to)' });
 });
 
-test('comment in direct mode refuses with the real gate error when writeEnabled is false (non-demo)', async () => {
-  const statePath = tempStatePath();
-  const configPath = tempConfigFile({ demo: false, writeEnabled: false });
-  const { code, err } = await run(['comment', 'P-1', 'looks', 'good'], { config, statePath, configPath, viaServer: false });
-  expect(code).toBe(1);
-  expect(err).toContain('write-back disabled; set writeEnabled: true in config.json');
-});
-
-test('pr-comment usage error when the repo#num ref is malformed', async () => {
-  const statePath = tempStatePath();
-  const { code, err } = await run(['pr-comment', 'not-a-ref', 'nice', 'work'], { config, statePath, viaServer: false });
-  expect(code).toBe(1);
-  expect(err).toContain('usage: devhud pr-comment <repo#num> <text...>');
-});
-
-test('pr-comment usage error when no comment text is given', async () => {
-  const statePath = tempStatePath();
-  const { code, err } = await run(['pr-comment', 'acme/webapp#482'], { config, statePath, viaServer: false });
-  expect(code).toBe(1);
-  expect(err).toContain('usage: devhud pr-comment <repo#num> <text...>');
-});
-
-test('pr-comment demo-refuses cleanly with repo/number parsed from the ref', async () => {
-  const statePath = tempStatePath();
-  const demoConfig = makeConfig({ demo: true });
-  const configPath = tempConfigFile({ demo: true });
-  const { code, out } = await run(['pr-comment', 'acme/webapp#482', 'nice', 'work', '--json'], { config: demoConfig, statePath, configPath, viaServer: false });
-  expect(code).toBe(0);
-  expect(JSON.parse(out)).toEqual({ ok: true, demo: true, message: 'demo mode: write-back is a no-op (nothing real to write to)' });
-});
-
 test('direct-mode transition refuses when a server.pid exists for a live process (split-brain guard)', async () => {
   const statePath = tempStatePath();
   const writeEnabledConfig = makeConfig({ demo: false, writeEnabled: true });
@@ -259,13 +228,10 @@ test('direct-mode transition refuses when a server.pid exists for a live process
   expect(err).toContain(`a server (pid ${process.pid}) appears to be running`);
 });
 
-test('transition/comment usage errors when KEY or status/text is missing', async () => {
+test('transition usage error when KEY or status is missing', async () => {
   const t = await run(['transition', 'P-1'], { config, statePath: tempStatePath(), viaServer: false });
   expect(t.code).toBe(1);
   expect(t.err).toContain('usage: devhud transition <KEY> <status...>');
-  const c = await run(['comment'], { config, statePath: tempStatePath(), viaServer: false });
-  expect(c.code).toBe(1);
-  expect(c.err).toContain('usage: devhud comment <KEY> <text...>');
 });
 
 test('exit code 1 for an unknown command', async () => {
@@ -393,26 +359,10 @@ test('open refuses and sends no token to a listener that fails the probe challen
   }
 });
 
-test('parseCli: free-text write commands keep their text verbatim, including option-looking words (L5)', () => {
-  expect(parseCli(['comment', 'PROJ-1', 'run', 'it', 'with', '--json', 'and', '-x'])).toEqual({
-    values: { json: false, help: false }, cmd: 'comment', rest: ['PROJ-1', 'run it with --json and -x'] });
-  // The documented trailing --json is still the flag...
-  expect(parseCli(['comment', 'PROJ-1', 'looks', 'good', '--json'])).toEqual({
-    values: { json: true, help: false }, cmd: 'comment', rest: ['PROJ-1', 'looks good'] });
-  // ...unless the text follows "--", after which nothing is interpreted.
-  expect(parseCli(['comment', 'PROJ-1', '--', 'pass', '--json'])).toEqual({
-    values: { json: false, help: false }, cmd: 'comment', rest: ['PROJ-1', 'pass --json'] });
-  expect(parseCli(['comment', '--', 'PROJ-1', '-v', '--json'])).toEqual({
-    values: { json: false, help: false }, cmd: 'comment', rest: ['PROJ-1', '-v --json'] });
+test('parseCli: free-text transition command keeps its text verbatim, including option-looking words (L5)', () => {
   // Flags before the KEY, globally or after the command.
-  expect(parseCli(['--json', 'pr-comment', 'webapp#12', '-x'])).toEqual({
-    values: { json: true, help: false }, cmd: 'pr-comment', rest: ['webapp#12', '-x'] });
   expect(parseCli(['transition', '--json', 'PROJ-1', 'In', 'Review'])).toEqual({
     values: { json: true, help: false }, cmd: 'transition', rest: ['PROJ-1', 'In Review'] });
-  expect(parseCli(['comment', 'PROJ-1'])).toMatchObject({ cmd: 'comment', rest: ['PROJ-1'] });
-  expect(parseCli(['comment', '--help'])).toMatchObject({ values: { help: true }, rest: [] });
-  // Unknown options before the KEY are still rejected, as for every command.
-  expect(() => parseCli(['comment', '-x', 'PROJ-1', 'hi'])).toThrow();
   // Other commands keep strict parsing over the whole argv.
   expect(parseCli(['ack', 'PROJ-1', '--json'])).toEqual({ values: { json: true, help: false }, cmd: 'ack', rest: ['PROJ-1'] });
   expect(() => parseCli(['ack', 'PROJ-1', '-x'])).toThrow();
@@ -421,25 +371,6 @@ test('parseCli: free-text write commands keep their text verbatim, including opt
 test('qualifyRepo prefixes bare names with the org and leaves qualified ones alone (L5)', () => {
   expect(qualifyRepo('webapp', 'acme')).toBe('acme/webapp');
   expect(qualifyRepo('other/svc', 'acme')).toBe('other/svc');
-});
-
-test('pr-comment with a bare repo name sends the org-qualified repo and the verbatim body (L5)', async () => {
-  // A stubbed fetch answers the probe, so the write goes "via server" and the
-  // exact /api/write payload can be inspected.
-  const sent: unknown[] = [];
-  vi.stubGlobal('fetch', vi.fn((url: string, init?: { body?: string }) => {
-    if (String(url).endsWith('/api/write') && init?.body) sent.push(JSON.parse(init.body));
-    return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
-  }));
-  try {
-    const statePath = tempStatePath();
-    writePidFile(join(dirname(statePath), 'server.pid'), config.port);
-    const { code } = await run(['pr-comment', 'webapp#12', 'use', '--force', 'not', '-x', '--json'], { config, statePath });
-    expect(code).toBe(0);
-    expect(sent).toEqual([{ type: 'pr_comment', repo: 'o/webapp', number: 12, body: 'use --force not -x' }]);
-  } finally {
-    vi.unstubAllGlobals();
-  }
 });
 
 // Review finding: a state file from before the list existed migrates to
@@ -470,8 +401,7 @@ test('wantsHelp: flag-position help only, never inside free text', () => {
   expect(wantsHelp([])).toBe(true);
   expect(wantsHelp(['--help'])).toBe(true);
   expect(wantsHelp(['status', '--help'])).toBe(true);
-  expect(wantsHelp(['comment', 'PROJ-1', 'rerun with', '--help'])).toBe(false);
-  expect(wantsHelp(['pr-comment', 'acme/x#1', '-h'])).toBe(false);
+  expect(wantsHelp(['transition', 'PROJ-1', 'In', 'Review', '--help'])).toBe(false);
   expect(wantsHelp(['todo'])).toBe(false);
 });
 

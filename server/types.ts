@@ -129,7 +129,7 @@ export interface AutoTransitionConfig {
 
 export interface JiraComment {
   // Jira comment id. Optional: fixtures and pre-existing lastCards lack it.
-  // Used to recognise comments the dashboard posted itself (State.postedCommentIds).
+  // Used to skip legacy write-back comments (State.postedCommentIds).
   id?: string;
   author: string;
   authorId?: string;
@@ -594,10 +594,11 @@ export interface State {
   // Auto-transition ledger (see AutoTransitionRecord). Optional: absent in
   // pre-existing state files; loadState defaults it to {}.
   autoTransitioned?: Record<string, AutoTransitionRecord>;
-  // Ids of Jira comments posted through write-back (performWrite), newest
-  // last, capped at POSTED_COMMENT_IDS_MAX. classify excludes them from the
-  // own-reply watermark so an automated post does not read as the user
-  // answering a question (L3). Optional; loadState defaults it to [].
+  // Legacy, read-only: ids of Jira comments posted by the comment write-back
+  // that older versions had (removed in #177; nothing appends here now).
+  // Kept so classify still excludes those old posts from the own-reply
+  // watermark; dropping it would make them count as the user answering a
+  // question (L3). Optional; loadState defaults it to [].
   postedCommentIds?: string[];
   // Per-PR local state for PRs with no card, keyed by "owner/repo#n".
   // dismissedAt: the PR's updatedAt when its review request was dismissed;

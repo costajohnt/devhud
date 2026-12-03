@@ -119,14 +119,13 @@ export async function opAction(ctx: OpCtx, { type, key, reason }: {
   return { ok: true, jiraStatus: r.jiraStatus };
 }
 
-// Write-back (transition/comment/pr_comment): the write call itself is a
-// network call to Jira/GitHub with no local state — but performWrite's
-// post-write refresh does write state.json (the same operation opAction/
-// opRefresh guard), so the direct branch needs the same split-brain guard.
-// Gate refusal (writeEnabled false, or demo mode) is handled entirely
-// inside performWrite.
+// Write-back (transition): the write call itself is a network call to Jira
+// with no local state — but performWrite's post-write refresh does write
+// state.json (the same operation opAction/opRefresh guard), so the direct
+// branch needs the same split-brain guard. Gate refusal (writeEnabled false,
+// or demo mode) is handled entirely inside performWrite.
 export async function opWrite(ctx: OpCtx, writeArgs: {
-  type: string; key?: string; repo?: string; number?: number; body?: string; status?: string;
+  type: string; key?: string; status?: string;
   // 'mcp' for writes an MCP tool asked for: gated by mcpWriteEnabled too.
   source?: 'mcp';
 }): Promise<WriteResult> {
@@ -148,9 +147,9 @@ export async function opWrite(ctx: OpCtx, writeArgs: {
   const state = loadState(ctx.statePath);
   const result = await performWrite({ state, ...writeArgs, configPath: ctx.configPath });
   if ('ok' in result && !('demo' in result)) {
-    // The external Jira/GitHub write already succeeded by this point — a
+    // The Jira write already succeeded by this point: a
     // blocked local save must not read as the whole call having failed
-    // (nothing needs retrying upstream, and retrying could double-post);
+    // (nothing needs retrying upstream, and retrying would write again);
     // it's a warning field on an otherwise-successful result, same
     // treatment as refreshError.
     try {

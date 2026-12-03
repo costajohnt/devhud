@@ -1,12 +1,12 @@
 import { test, expect, vi, afterEach } from 'vitest';
-import { buildAdfDoc, findTransition, checkWriteGate, performWrite, transitionCard, commentCard, commentPr, autoTransitionMergedCards, getIssueStatus, recordPostedComment, POSTED_COMMENT_IDS_MAX, type LiveStatus, updateIssue, appendToAdf, fixVersionFor, qaBlock, planReadiness, QA_BLOCK_MAX, DESCRIPTION_MAX } from './writeback.ts';
+import { buildAdfDoc, findTransition, checkWriteGate, performWrite, transitionCard, autoTransitionMergedCards, getIssueStatus, type LiveStatus, updateIssue, appendToAdf, fixVersionFor, qaBlock, planReadiness, QA_BLOCK_MAX, DESCRIPTION_MAX } from './writeback.ts';
 import { classifyCard, failureKind, hasQaInstructions } from './classify.ts';
 import { adfToText } from './jira.ts';
 import { emptyState, emptySnapshot } from './state.ts';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import type { Ack, AutoTransitionConfig, AutoTransitionRecord, Card, CardState, Config, JiraConfig, GithubConfig, State, Item, Pr, PrRef } from './types.ts';
+import type { Ack, AutoTransitionConfig, AutoTransitionRecord, Card, CardState, Config, JiraConfig, State, Item, Pr, PrRef } from './types.ts';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -134,13 +134,24 @@ test('performWrite rejects an unknown type before touching the gate', async () =
   expect(result).toEqual({ error: 'unknown write type "delete"', status: 400 });
 });
 
-test('performWrite rejects non-string key/repo/body/status before any upstream call (L3)', async () => {
+// #177 removed comment write-back. Even with every gate open, the old types
+// must be rejected outright, never reaching Jira or GitHub.
+test('performWrite rejects the removed comment and pr_comment types with every gate open (#177)', async () => {
+  const fetchSpy = vi.fn();
+  vi.stubGlobal('fetch', fetchSpy);
+  const loadConfigFn = stubLoadConfig({ ...scopedConfig, writeEnabled: true, mcpWriteEnabled: true, demo: false });
+  for (const type of ['comment', 'pr_comment']) {
+    const result = await performWrite({ state: emptyState(), type, key: 'PROJ-1', status: 'hi', loadConfigFn, source: 'mcp' });
+    expect(result).toEqual({ error: `unknown write type "${type}"`, status: 400 });
+  }
+  expect(fetchSpy).not.toHaveBeenCalled();
+});
+
+test('performWrite rejects non-string key/status before any upstream call (L3)', async () => {
   const state = emptyState();
   const fetchSpy = vi.spyOn(global, 'fetch');
-  const err = { error: 'key, repo, body and status must be strings', status: 400 };
-  expect(await performWrite({ state, type: 'comment', key: 'P-1', body: { x: 1 } as unknown as string, configPath: NO_CONFIG })).toEqual(err);
+  const err = { error: 'key and status must be strings', status: 400 };
   expect(await performWrite({ state, type: 'transition', key: 'P-1', status: 5 as unknown as string, configPath: NO_CONFIG })).toEqual(err);
-  expect(await performWrite({ state, type: 'pr_comment', repo: ['o/r'] as unknown as string, number: 1, body: 'hi', configPath: NO_CONFIG })).toEqual(err);
   expect(fetchSpy).not.toHaveBeenCalled();
   fetchSpy.mockRestore();
 });
@@ -148,8 +159,6 @@ test('performWrite rejects non-string key/repo/body/status before any upstream c
 test('performWrite validates required fields per type', async () => {
   const state = emptyState();
   expect(await performWrite({ state, type: 'transition', key: 'P-1', configPath: NO_CONFIG })).toEqual({ error: 'transition requires key and status', status: 400 });
-  expect(await performWrite({ state, type: 'comment', key: 'P-1', configPath: NO_CONFIG })).toEqual({ error: 'comment requires key and body', status: 400 });
-  expect(await performWrite({ state, type: 'pr_comment', repo: 'o/r', configPath: NO_CONFIG })).toEqual({ error: 'pr_comment requires repo, number, and body', status: 400 });
 });
 
 test('performWrite: demo mode returns a stub success shape without dispatching a network write', async () => {
@@ -160,24 +169,13 @@ test('performWrite: demo mode returns a stub success shape without dispatching a
 
 test('performWrite: writeEnabled false (non-demo) refuses with a real error, not a stub', async () => {
   const config = { demo: false, writeEnabled: false };
-  const result = await performWrite({ state: emptyState(), type: 'comment', key: 'P-1', body: 'hi', loadConfigFn: stubLoadConfig(config) });
+  const result = await performWrite({ state: emptyState(), type: 'transition', key: 'P-1', status: 'Done', loadConfigFn: stubLoadConfig(config) });
   expect(result).toEqual({ error: 'write-back disabled; set writeEnabled: true in config.json', status: 403 });
 });
 
 test('performWrite rejects a Jira key that looks like a path-traversal attempt', async () => {
-  const result = await performWrite({ state: emptyState(), type: 'comment', key: 'PROJ-1/../x', body: 'hi', configPath: NO_CONFIG });
+  const result = await performWrite({ state: emptyState(), type: 'transition', key: 'PROJ-1/../x', status: 'Done', configPath: NO_CONFIG });
   expect(result).toEqual({ error: 'invalid Jira issue key "PROJ-1/../x"', status: 400 });
-});
-
-test('performWrite rejects a malformed repo for pr_comment', async () => {
-  const result = await performWrite({ state: emptyState(), type: 'pr_comment', repo: 'not-a-repo', number: 1, body: 'hi', configPath: NO_CONFIG }) as LooseWrite;
-  expect(result.status).toBe(400);
-  expect(result.error).toContain('invalid repo');
-});
-
-test('performWrite rejects a non-integer PR number for pr_comment', async () => {
-  const result = await performWrite({ state: emptyState(), type: 'pr_comment', repo: 'o/r', number: '1; rm -rf' as unknown as number, body: 'hi', configPath: NO_CONFIG }) as LooseWrite;
-  expect(result.status).toBe(400);
 });
 
 test('performWrite re-reads the gate from disk: a config.json flip to false takes effect with no restart', async () => {
@@ -189,7 +187,7 @@ test('performWrite re-reads the gate from disk: a config.json flip to false take
     writeEnabled: false, // the on-disk truth
   }));
   const result = await performWrite({
-    state: emptyState(), type: 'comment', key: 'P-1', body: 'hi', configPath,
+    state: emptyState(), type: 'transition', key: 'P-1', status: 'Done', configPath,
   });
   expect(result).toEqual({ error: 'write-back disabled; set writeEnabled: true in config.json', status: 403 });
 });
@@ -199,7 +197,7 @@ test('performWrite fails CLOSED when the config re-read throws', async () => {
   // the write must refuse. This is what stops a long-running process from
   // continuing to write after config.json is deleted or made briefly
   // unreadable.
-  const result = await performWrite({ state: emptyState(), type: 'comment', key: 'P-1', body: 'hi', configPath: NO_CONFIG }) as LooseWrite;
+  const result = await performWrite({ state: emptyState(), type: 'transition', key: 'P-1', status: 'Done', configPath: NO_CONFIG }) as LooseWrite;
   expect(result.status).toBe(403);
   expect(result.error).toContain('config re-read failed');
   expect(result.error).toContain('refusing write');
@@ -208,12 +206,12 @@ test('performWrite fails CLOSED when the config re-read throws', async () => {
 
 test('performWrite: a successful write with a failing post-write refresh is still ok:true, with refreshError set', async () => {
   const config = { demo: false, writeEnabled: true, jira: { baseUrl: 'https://x.atlassian.net', email: 'a@b.c', apiToken: 't', projectKey: 'P' } };
-  const fetchMock = () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) } as Response);
+  const fetchMock = () => Promise.resolve({ ok: true, json: () => Promise.resolve({ transitions: [{ id: '1', to: { name: 'Done' } }] }) } as Response);
   const originalFetch = global.fetch;
   global.fetch = fetchMock;
   try {
     const result = await performWrite({
-      state: emptyState(), type: 'comment', key: 'P-1', body: 'hi',
+      state: emptyState(), type: 'transition', key: 'P-1', status: 'Done',
       refreshFn: () => { throw new Error('jira down mid-refresh'); },
       loadConfigFn: stubLoadConfig(config),
     }) as LooseWrite;
@@ -284,55 +282,7 @@ test('transitionCard throws on a non-2xx POST (the transition itself rejected)',
   await expect(transitionCard(cfg, 'PROJ-1', 'Done')).rejects.toThrow(/Jira 400/);
 });
 
-test('commentCard POSTs the body wrapped in an ADF doc to the comment endpoint', async () => {
-  let capturedUrl = '', capturedBody = '';
-  const fetchMock = vi.fn((url: string | URL, init?: RequestInit) => {
-    capturedUrl = String(url);
-    capturedBody = init?.body as string;
-    return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
-  });
-  vi.stubGlobal('fetch', fetchMock);
-  const cfg: JiraConfig = { baseUrl: 'https://x.atlassian.net', email: 'a@b.c', apiToken: 't', projectKey: 'PROJ', accountId: 'id', statuses: { todo: 'To Do', inTest: 'In Test', done: 'Done' } };
-
-  await commentCard(cfg, 'PROJ-1', 'looks good');
-
-  expect(capturedUrl).toBe('https://x.atlassian.net/rest/api/3/issue/PROJ-1/comment');
-  expect(JSON.parse(capturedBody)).toEqual({ body: buildAdfDoc('looks good') });
-});
-
-test('commentCard throws on a non-2xx response', async () => {
-  const fetchMock = vi.fn(() => Promise.resolve({ ok: false, status: 403, text: () => Promise.resolve('forbidden') }));
-  vi.stubGlobal('fetch', fetchMock);
-  const cfg: JiraConfig = { baseUrl: 'https://x.atlassian.net', email: 'a@b.c', apiToken: 't', projectKey: 'PROJ', accountId: 'id', statuses: { todo: 'To Do', inTest: 'In Test', done: 'Done' } };
-  await expect(commentCard(cfg, 'PROJ-1', 'hi')).rejects.toThrow(/Jira 403/);
-});
-
-test('commentPr POSTs the plain-text body to the GitHub issue-comments endpoint', async () => {
-  let capturedUrl = '', capturedBody = '', capturedAuth = '';
-  const fetchMock = vi.fn((url: string | URL, init?: RequestInit) => {
-    capturedUrl = String(url);
-    capturedBody = init?.body as string;
-    capturedAuth = (init?.headers as Record<string, string>)?.Authorization ?? '';
-    return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
-  });
-  vi.stubGlobal('fetch', fetchMock);
-  const cfg: GithubConfig = { token: 'ghtoken', org: 'acme', repos: [], username: 'me' };
-
-  await commentPr(cfg, 'acme/webapp', 482, 'nice work');
-
-  expect(capturedUrl).toBe('https://api.github.com/repos/acme/webapp/issues/482/comments');
-  expect(JSON.parse(capturedBody)).toEqual({ body: 'nice work' });
-  expect(capturedAuth).toBe('Bearer ghtoken');
-});
-
-test('commentPr throws on a non-2xx response', async () => {
-  const fetchMock = vi.fn(() => Promise.resolve({ ok: false, status: 422, text: () => Promise.resolve('unprocessable') }));
-  vi.stubGlobal('fetch', fetchMock);
-  const cfg: GithubConfig = { token: 't', org: 'acme', repos: [], username: 'me' };
-  await expect(commentPr(cfg, 'acme/webapp', 482, 'hi')).rejects.toThrow(/GitHub 422/);
-});
-
-// --- write scope: shape-valid targets outside the configured project/repos ---
+// --- write scope: shape-valid targets outside the configured project ---
 
 const scopedConfig = {
   demo: false, writeEnabled: true,
@@ -342,27 +292,18 @@ const scopedConfig = {
 
 test('performWrite refuses a well-formed Jira key outside the configured project', async () => {
   const result = await performWrite({
-    state: emptyState(), type: 'comment', key: 'OTHER-1', body: 'hi',
+    state: emptyState(), type: 'transition', key: 'OTHER-1', status: 'Done',
     loadConfigFn: stubLoadConfig(scopedConfig),
   }) as LooseWrite;
   expect(result.status).toBe(403);
   expect(result.error).toContain('outside the configured project PROJ');
 });
 
-test('performWrite refuses a well-formed repo not in the configured github.repos list', async () => {
-  const result = await performWrite({
-    state: emptyState(), type: 'pr_comment', repo: 'o/not-mine', number: 1, body: 'hi',
-    loadConfigFn: stubLoadConfig(scopedConfig),
-  }) as LooseWrite;
-  expect(result.status).toBe(403);
-  expect(result.error).toContain('not in the configured github.repos list');
-});
-
-test('performWrite allows in-scope targets through the scope check', async () => {
-  const fetchMock = vi.fn(() => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }));
+test('performWrite allows an in-scope Jira key through the scope check', async () => {
+  const fetchMock = vi.fn(() => Promise.resolve({ ok: true, json: () => Promise.resolve({ transitions: [{ id: '1', to: { name: 'Done' } }] }) }));
   vi.stubGlobal('fetch', fetchMock);
   const result = await performWrite({
-    state: emptyState(), type: 'pr_comment', repo: 'o/r', number: 1, body: 'hi',
+    state: emptyState(), type: 'transition', key: 'PROJ-1', status: 'Done',
     loadConfigFn: stubLoadConfig(scopedConfig),
     refreshFn: (async ({ state: s }: { state: { snapshot: unknown } }) => s.snapshot) as never,
   }) as LooseWrite;
@@ -722,70 +663,6 @@ test('getIssueStatus reads fields=status and maps statusCategory like jira.ts', 
   expect(await getIssueStatus(cfg, 'PROJ-1', false)).toEqual({ status: 'In Test', statusCategory: '', fixVersions: ['1.2'], labels: ['multi-pr'], description: QA_DOC });
   vi.stubGlobal('fetch', vi.fn(() => Promise.resolve({ ok: false, status: 503, text: () => Promise.resolve('down') })));
   await expect(getIssueStatus(cfg, 'PROJ-1')).rejects.toThrow('Jira 503: down');
-});
-
-// --- L3: comment ids posted by write-back ---
-
-test('commentCard returns the created comment id from Jira\'s response', async () => {
-  vi.stubGlobal('fetch', vi.fn(() => Promise.resolve({ ok: true, json: () => Promise.resolve({ id: '10042' }) })));
-  const cfg: JiraConfig = { baseUrl: 'https://x.atlassian.net', email: 'a@b.c', apiToken: 't', projectKey: 'PROJ', accountId: 'id', statuses: { todo: 'To Do', inTest: 'In Test', done: 'Done' } };
-  expect(await commentCard(cfg, 'PROJ-1', 'hi')).toEqual({ commentId: '10042' });
-  // A non-JSON body is not an error: the comment was still created.
-  vi.stubGlobal('fetch', vi.fn(() => Promise.resolve({ ok: true, json: () => Promise.reject(new SyntaxError('bad')) })));
-  expect(await commentCard(cfg, 'PROJ-1', 'hi')).toEqual({});
-});
-
-test('performWrite records the posted comment id in state before the post-write refresh', async () => {
-  vi.stubGlobal('fetch', vi.fn(() => Promise.resolve({ ok: true, json: () => Promise.resolve({ id: '555' }) })));
-  const state = emptyState();
-  let seenInRefresh: string[] | undefined;
-  const result = await performWrite({
-    state, type: 'comment', key: 'PROJ-1', body: 'automated note',
-    loadConfigFn: stubLoadConfig(baseAutoConfig),
-    refreshFn: (async ({ state: s }: { state: State }) => { seenInRefresh = [...(s.postedCommentIds ?? [])]; return s.snapshot; }) as never,
-  }) as LooseWrite;
-  expect(result.ok).toBe(true);
-  expect(state.postedCommentIds).toEqual(['555']);
-  expect(seenInRefresh).toEqual(['555']);
-  expect(result).not.toHaveProperty('commentId');
-});
-
-test('recordPostedComment keeps a bounded, deduped list', () => {
-  const state = emptyState();
-  for (let i = 0; i < POSTED_COMMENT_IDS_MAX + 5; i++) recordPostedComment(state, String(i));
-  recordPostedComment(state, '10');
-  expect(state.postedCommentIds).toHaveLength(POSTED_COMMENT_IDS_MAX);
-  expect(state.postedCommentIds!.at(-1)).toBe('10');
-  expect(state.postedCommentIds!.filter(x => x === '10')).toHaveLength(1);
-  expect(state.postedCommentIds).not.toContain('0');
-});
-
-test('commentPr authenticates with the identity that owns the PR repo, not the first identity (#108)', async () => {
-  let capturedAuth = '';
-  vi.stubGlobal('fetch', vi.fn((_url: string | URL, init?: RequestInit) => {
-    capturedAuth = (init?.headers as Record<string, string>)?.Authorization ?? '';
-    return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
-  }));
-  const cfg: GithubConfig = {
-    token: 'tok-work', org: 'acme', repos: ['acme/webapp', 'me/side'], username: 'work-user',
-    identities: [
-      { username: 'work-user', token: 'tok-work', repos: ['acme/webapp'] },
-      { username: 'personal-user', token: 'tok-personal', repos: ['me/side'] },
-    ],
-  };
-  await commentPr(cfg, 'me/side', 7, 'hi');
-  expect(capturedAuth).toBe('Bearer tok-personal');
-});
-
-test('commentPr refuses a repo no identity owns and never posts (#108)', async () => {
-  const fetchMock = vi.fn(() => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }));
-  vi.stubGlobal('fetch', fetchMock);
-  const cfg: GithubConfig = {
-    token: 'tok-work', org: 'acme', repos: ['acme/webapp', 'acme/other'], username: 'work-user',
-    identities: [{ username: 'work-user', token: 'tok-work', repos: ['acme/webapp'] }],
-  };
-  await expect(commentPr(cfg, 'acme/other', 7, 'hi')).rejects.toThrow(/no GitHub identity owns "acme\/other"/);
-  expect(fetchMock).not.toHaveBeenCalled();
 });
 
 // Audit 2026-10-29 M2: a card moved In Test -> back to In Progress between two

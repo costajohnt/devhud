@@ -91,14 +91,6 @@ export async function transitionCard(ctx: Ctx & { key: string; status: string })
   return await opWrite(ctx, { type: 'transition', key: ctx.key, status: ctx.status, source: 'mcp' });
 }
 
-export async function commentCard(ctx: Ctx & { key: string; body: string }): Promise<WriteResult> {
-  return await opWrite(ctx, { type: 'comment', key: ctx.key, body: ctx.body, source: 'mcp' });
-}
-
-export async function commentPr(ctx: Ctx & { repo: string; number: number; body: string }): Promise<WriteResult> {
-  return await opWrite(ctx, { type: 'pr_comment', repo: ctx.repo, number: ctx.number, body: ctx.body, source: 'mcp' });
-}
-
 export interface CardCommentsShape {
   key: string;
   comments: unknown[];

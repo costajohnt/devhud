@@ -136,7 +136,9 @@ function migrateSnapshot(state: State): State {
   return state;
 }
 
-// Fields added for the auto-transition safety work (H1/L3). Hand-editable
+// Fields added for the auto-transition safety work (H1/L3). postedCommentIds
+// is legacy-only since #177 (nothing appends to it; it still filters the
+// own-reply watermark in classify). Hand-editable
 // file, so anything of the wrong shape resets to the empty default rather
 // than throwing inside the tick.
 function migrateWritebackLedgers(state: State): State {
