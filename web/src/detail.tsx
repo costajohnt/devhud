@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'preact/hooks';
 import type { Item } from './types.js';
-import { ago } from './board.js';
+import { ago, trailLine } from './board.js';
 
 // Jira can omit created/updated (server sends null); an unguarded
 // `new Date(null)` rendered a literal "Invalid Date" here.
@@ -207,6 +207,15 @@ export function Detail({ item, onClose, act, actionInFlight }:
               <span class={`dot ${reviewDotClass(item.pr.reviewState)}`} />
               <span>{item.pr.reviewState.replace('_', ' ')}</span>
             </span>
+          </div>
+        )}
+
+        {!!item.trail?.length && (
+          <div class="pr-detail-field">
+            <span class="pr-detail-field-label">Recent events</span>
+            <ul class="pr-detail-trail">
+              {item.trail.map((e, i) => <li key={`${i}-${e.kind}-${e.at}`}>{trailLine(e)}</li>)}
+            </ul>
           </div>
         )}
 

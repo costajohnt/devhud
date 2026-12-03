@@ -6,7 +6,7 @@
 import { test, expect, vi, beforeEach } from 'vitest';
 import { h, render } from 'preact';
 import { act } from 'preact/test-utils';
-import { useBoardFilter, BoardList, BoardStats, BoardFilterBar, ago, prBadge } from './board.js';
+import { useBoardFilter, BoardList, BoardStats, BoardFilterBar, ago, agoShort, prBadge } from './board.js';
 import type { DashboardData, Item, PrRef } from './types.js';
 
 const pr = (overrides: Partial<PrRef> = {}): PrRef => ({
@@ -114,6 +114,15 @@ test('every external PR link carries rel="noopener noreferrer"', () => {
   // The audit found this drifted on exactly one anchor; assert on all of them
   // rather than a representative sample.
   for (const a of links) expect(a.getAttribute('rel')).toBe('noopener noreferrer');
+});
+
+test('a card shows its latest trail event as one muted line; a card without a trail (older snapshot) shows none (#174)', () => {
+  const at = new Date(Date.now() - 2 * 3600_000).toISOString();
+  mountList(data({ 'In Progress': [
+    item({ key: 'P-1', trail: [{ kind: 'review', text: 'Kevin approved', actor: 'Kevin', at }, { kind: 'pr_opened', text: 'PR opened', actor: null, at }] }),
+    item({ key: 'P-2' }),
+  ] }));
+  expect([...host.querySelectorAll('.pr-row-trail')].map(e => e.textContent)).toEqual(['Kevin approved, 2h ago']);
 });
 
 test('clicking a row selects it; clicking its PR link does not', () => {
@@ -289,6 +298,15 @@ test('the Filed by me stat card always links to /filed', () => {
   const filedCard = [...host.querySelectorAll('.stat-card')].find(c => c.textContent?.includes('Filed by me'))!;
   expect(filedCard.tagName).toBe('A');
   expect(filedCard.getAttribute('href')).toBe('/filed');
+});
+
+test('agoShort() reads minutes and hours, a future time as just now, then whole days (#174)', () => {
+  const now = Date.now();
+  expect(agoShort(new Date(now + 3600_000).toISOString())).toBe('just now');
+  expect(agoShort(new Date(now - 30_000).toISOString())).toBe('just now');
+  expect(agoShort(new Date(now - 5 * 60_000).toISOString())).toBe('5m ago');
+  expect(agoShort(new Date(now - 2 * 3600_000).toISOString())).toBe('2h ago');
+  expect(agoShort(new Date(now - 3 * 86400000).toISOString())).toBe('3d ago');
 });
 
 test('ago() reads today as "today" and older dates in whole days', () => {

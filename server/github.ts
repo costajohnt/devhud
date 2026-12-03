@@ -26,7 +26,7 @@ interface GqlPr {
 
 // A check run reports name + conclusion, a legacy commit status reports
 // context + state; both live in the same rollup.
-interface GqlCheck { name?: string | null; conclusion?: string | null; context?: string | null; state?: string | null }
+interface GqlCheck { name?: string | null; conclusion?: string | null; completedAt?: string | null; context?: string | null; state?: string | null; createdAt?: string | null }
 interface GqlRollup { state?: string | null; contexts?: { nodes?: (GqlCheck | null)[] | null } | null }
 
 interface RawReview {
@@ -137,6 +137,10 @@ export function mapPr(node: GqlPr, repo: string): Pr {
   const rollup = headRollup?.state;
   const ciStatus = state === 'open' ? ciFromRollup(rollup) : 'unknown';
   const verdict = ciStatus === 'failing' ? ciBaseVerdict(headRollup, node.baseRef?.target?.statusCheckRollup) : null;
+  // When the verdict landed: the newest check time on the head (#174 trail).
+  const ciAt = ciStatus === 'passing' || ciStatus === 'failing'
+    ? (headRollup?.contexts?.nodes ?? []).map(c => c?.completedAt ?? c?.createdAt ?? '').sort().at(-1) || undefined
+    : undefined;
   return {
     repo,
     number: node.number,
@@ -154,6 +158,7 @@ export function mapPr(node: GqlPr, repo: string): Pr {
     ciStatus,
     ...(verdict ? { ciNewFailures: verdict.newFailures } : {}),
     ...(verdict?.basePending ? { ciBasePending: true } : {}),
+    ...(ciAt ? { ciAt } : {}),
     // Pending review requests are visible at discovery; approvals and change
     // requests need the reviews list, which enrichPr fetches for linked PRs.
     reviewState: (node.reviewRequests?.totalCount ?? 0) > 0 ? 'review_required' : 'none',
@@ -440,7 +445,7 @@ const PR_SEARCH = `query($q: String!) {
 // per PR, no extra request), so base-branch failures need no cache (#79).
 const PR_SEARCH_QUERY = `${PR_SEARCH}
 fragment Checks on StatusCheckRollup {
-  contexts(first: 50) { nodes { ... on CheckRun { name conclusion } ... on StatusContext { context state } } }
+  contexts(first: 50) { nodes { ... on CheckRun { name conclusion completedAt } ... on StatusContext { context state createdAt } } }
 }`;
 
 interface PrSearchData { search?: { nodes?: (Partial<GqlPr> | null)[] | null } | null }
@@ -614,6 +619,8 @@ export async function enrichPr(pr: Pr, cfg: GithubConfig): Promise<Pr> {
   delete pr.reviewedAt;
   delete pr.reviewedBy;
   if (decided) Object.assign(pr, decided);
+  pr.reviews = latestReviews(reviews).flatMap(r => r.submitted_at
+    ? [{ by: r.user?.login ?? '', state: r.state === 'APPROVED' ? 'approved' as const : 'changes_requested' as const, at: r.submitted_at }] : []);
   pr.enriched = true;
   pr.enrichedAt = new Date().toISOString();
   return pr;

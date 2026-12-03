@@ -8,6 +8,17 @@ export const ago = (iso: string | null) => {
   return d <= 0 ? 'today' : `${d}d ago`;
 };
 
+// Finer than ago() for the event trail (#174): "2h ago" reads better than
+// "today" under a card. A future time (clock skew) reads as just now.
+export const agoShort = (iso: string) => {
+  const m = Math.floor((Date.now() - Date.parse(iso)) / 60000);
+  if (!(m >= 1)) return 'just now';
+  return m < 60 ? `${m}m ago` : m < 1440 ? `${Math.floor(m / 60)}h ago` : ago(iso);
+};
+
+// One trail event as a line: "Kevin approved, 2h ago".
+export const trailLine = (e: { text: string; at: string }) => `${e.text}, ${agoShort(e.at)}`;
+
 // What needs a look (CI failing, unseen comments) and the quiet hand-off
 // flags. PR state and review live in prBadge.
 function pill(item: Item): { text: string; cls: string } | null {
@@ -225,6 +236,7 @@ export function BoardList({ data, selectedKey, onSelect, board }:
                   {badge && <span class={badge.cls}>{badge.text}</span>}
                   {p && <span class={p.cls}>{p.text}</span>}
                   <span class="pr-row-age">{ago(i.updatedAt)}</span>
+                  {i.trail?.[0] && <span class="pr-row-trail">{trailLine(i.trail[0])}</span>}
                 </div>
               );
             })}

@@ -178,6 +178,12 @@ export interface PrComment {
   isBot?: boolean;
 }
 
+export interface PrReview {
+  by: string;
+  state: 'approved' | 'changes_requested';
+  at: string;
+}
+
 export interface Pr {
   repo: string;
   number: number;
@@ -209,6 +215,12 @@ export interface Pr {
   // ready_to_merge ack is scoped to. Absent when unknown (older lastPrs).
   reviewedAt?: string;
   reviewedBy?: string;
+  // Each human reviewer's latest approval or change request (github.ts
+  // latestReviews), for the card's event trail (#174). Absent in older lastPrs.
+  reviews?: PrReview[];
+  // When the head commit's CI verdict landed (newest check completion), set
+  // while ciStatus is passing or failing. Trail only (#174).
+  ciAt?: string;
   // Head commit SHA: the event a ci_failing ack is scoped to.
   headSha?: string;
   isDraft?: boolean;
@@ -268,6 +280,15 @@ export interface AttentionEvent {
   actor: string | null;
 }
 
+// One card trail entry (#174). text reads on its own ("Kevin approved",
+// "You moved to In Test"); actor is who did it, null when unknown.
+export interface TrailEvent {
+  kind: string;
+  text: string;
+  actor: string | null;
+  at: string;
+}
+
 // An ack (CardState.acks): the event id it was taken at, and that event's
 // time, or the data horizon when the event's time (or the event) was not
 // known. A different event re-raises only if it is not older than this, so
@@ -291,6 +312,10 @@ export interface Item {
   // Quiet card flags ('missing_qa_instructions', 'missing_fix_version'):
   // shown on the card, never in Needs Attention. Optional like events.
   flags?: string[];
+  // Recent events on the card, newest first, at most TRAIL_MAX (refresh.ts
+  // cardTrail, #174): context only, never Needs Attention. Optional: absent
+  // in snapshots persisted before it existed.
+  trail?: TrailEvent[];
   newComments: NewComment[];
   comments: NewComment[];
   pr: PrRef | null;
@@ -474,6 +499,10 @@ export interface CardState {
   // the user, automation or devhud moves the card): raises qa_rejected
   // (from In Test or Done back to a pre-test status) or status_changed.
   statusEvent?: StatusEvent | null;
+  // The latest status change by anyone but devhud (whose moves are in
+  // State.autoTransitioned), for the card's trail (#174). self: the user
+  // made it. Optional: absent until a change is read.
+  lastMove?: { at: string; actor: string | null; to: string; self?: boolean };
 }
 
 export interface StatusEvent extends AttentionEvent {

@@ -61,6 +61,8 @@ export function formatStatus(payload: Snapshot): string {
     lines.push(`${g.status} (${g.items.length}):`);
     for (const item of g.items) {
       lines.push(`  ${item.key}  ${item.summary}${item.attention.length ? `  [${item.attention.join(', ')}]` : ''}`);
+      const last = item.trail?.[0];
+      if (last) lines.push(`      ${last.text}, ${last.at}`);
     }
   }
   lines.push(`Done: ${payload.doneTotal}`);
