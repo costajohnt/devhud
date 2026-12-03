@@ -1,7 +1,7 @@
 import { readFileSync, writeFileSync, renameSync, mkdirSync, chmodSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { statusGroups } from './classify.ts';
-import type { State, CelebratedEntry, Snapshot, Item } from './types.ts';
+import type { Ack, State, CelebratedEntry, Snapshot, Item } from './types.ts';
 
 export function emptyState(): State {
   // Null-prototype cards dict: defense in depth against prototype pollution
@@ -19,6 +19,9 @@ export function emptyState(): State {
 // null prototype re-established after every load — Object.create(null)
 // only protects state built fresh via emptyState().
 function withNullProtoCards(state: State): State {
+  // A pre-#172 ack was taken on data no newer than the last snapshot's.
+  const asOf = state.snapshot?.dataAsOf ?? state.snapshot?.updatedAt;
+  const horizon = typeof asOf === 'string' ? asOf : null;
   state.cards = Object.assign(Object.create(null), state.cards) as State['cards'];
   for (const k of Object.keys(state.cards)) {
     const cs = state.cards[k];
@@ -31,7 +34,7 @@ function withNullProtoCards(state: State): State {
       delete state.cards[k];
       continue;
     }
-    migrateAcks(cs, `card ${k}`);
+    migrateAcks(cs, `card ${k}`, horizon);
     // Manual pins went with the bucket board (#171); drop them so the next
     // save stops writing them.
     const legacy = cs as { override?: unknown; overrideAt?: unknown; lastStatus?: unknown };
@@ -40,7 +43,7 @@ function withNullProtoCards(state: State): State {
     delete legacy.lastStatus;
   }
   for (const [ref, ps] of Object.entries(state.ownPrs ?? {})) {
-    if (ps && typeof ps === 'object') migrateAcks(ps, `PR ${ref}`);
+    if (ps && typeof ps === 'object') migrateAcks(ps, `PR ${ref}`, horizon);
   }
   return state;
 }
@@ -49,13 +52,14 @@ function withNullProtoCards(state: State): State {
 // (ackedReasons, plus autoTransitionEvent scoping the two decision
 // reasons). Each becomes an event-scoped ack: the auto-transition ones keep
 // their event id (same format), the rest record '' and adopt whatever event
-// is current on the next healthy refresh, so an upgrade keeps everything
-// acked muted until something newer happens. state.json is hand-editable:
-// acks of the wrong shape reset to null here at the load boundary rather
-// than throwing inside classify on every refresh; applyAcks drops element
-// junk (unknown reasons, non-string ids).
-type LegacyAcks = { acks?: Record<string, string> | null; ackedReasons?: unknown; autoTransitionEvent?: unknown };
-function migrateAcks(o: LegacyAcks, what: string): void {
+// is current on the next healthy refresh unless it is newer than the last
+// snapshot's data, so an upgrade keeps everything acked muted until
+// something newer happens. state.json is hand-editable: acks of the wrong
+// shape reset to null here at the load boundary rather than throwing inside
+// classify on every refresh; applyAcks drops element junk (unknown reasons,
+// malformed acks).
+type LegacyAcks = { acks?: Record<string, Ack> | null; ackedReasons?: unknown; autoTransitionEvent?: unknown };
+function migrateAcks(o: LegacyAcks, what: string, horizon: string | null): void {
   const { ackedReasons: old, autoTransitionEvent: event } = o;
   delete o.ackedReasons;
   delete o.autoTransitionEvent;
@@ -69,9 +73,9 @@ function migrateAcks(o: LegacyAcks, what: string): void {
     return;
   }
   const scoped = typeof event === 'string' ? event : '';
-  const acks: Record<string, string> = { ...o.acks };
+  const acks: Record<string, Ack> = { ...o.acks };
   for (const r of old) {
-    if (typeof r === 'string') acks[r] ??= r === 'merged_multi_pr' || r === 'auto_transition_blocked' ? scoped : '';
+    if (typeof r === 'string') acks[r] ??= { id: r === 'merged_multi_pr' || r === 'auto_transition_blocked' ? scoped : '', at: horizon };
   }
   o.acks = Object.keys(acks).length ? acks : null;
 }

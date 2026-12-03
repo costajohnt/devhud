@@ -75,7 +75,7 @@ Acknowledges a card's attention flags:
 - Clears `item.attention` and `item.newComments` on the in-memory snapshot. The card stays in its status group: grouping is the Jira status alone.
 - Resets the "seen" horizon (`cardState.lastSeenPr` and `lastSeenJira`) to the *data horizon*, not wall-clock time: the last snapshot's `dataAsOf`, the time its data was read (taken before the first fetch, and held at an earlier read when a source fell back to cached data). Not `updatedAt`, which is stamped after every fetch finishes: a comment that landed during the refresh would sit before it, be missing from the snapshot, and be silently treated as seen. Snapshots persisted before `dataAsOf` existed fall back to `updatedAt`.
 
-With an optional `reason` (one of the reasons below), the ack dismisses just that one Needs Attention entry: `{ "type": "ack", "key": "PROJ-123", "reason": "new_pr_comments" }`. `new_pr_comments` advances only `lastSeenPr`, `new_jira_comments` only `lastSeenJira`, and any other reason is recorded in `cardState.acks` against the event behind it (`item.events[reason].id`): hidden while that event is current, raised again by a newer one (another failing push, a new review, another status change). A whole-card ack does the same for every visible reason. The card's other attention reasons and its other source's comments are untouched. An unknown reason is a `400`.
+With an optional `reason` (one of the reasons below), the ack dismisses just that one Needs Attention entry: `{ "type": "ack", "key": "PROJ-123", "reason": "new_pr_comments" }`. `new_pr_comments` advances only `lastSeenPr`, `new_jira_comments` only `lastSeenJira`, and any other reason is recorded in `cardState.acks` against the event behind it (`item.events[reason]`: its id, and its time or else the data horizon): hidden while that event is current, raised again by a newer one (another failing push, a new review, another status change), and not by an older one the fingerprint falls back to. A whole-card ack does the same for every visible reason. The card's other attention reasons and its other source's comments are untouched. An unknown reason is a `400`.
 
 `reason: "review_requested"` takes a PR ref instead of a Jira key (`{ "type": "ack", "key": "acme/api#12", "reason": "review_requested" }`, `400` if it is not `owner/repo#n`). It records `state.prs[key].dismissedAt` = the PR's `updatedAt`, and the request stays out of Needs Attention until the PR's `updatedAt` moves past that (a push, comment or re-request). Dismissals are pruned to the PRs still requesting review on each clean fetch.
 
@@ -232,7 +232,8 @@ Built by `server/queue.ts` from every board item's `attention` list: one entry p
   title: string,         // e.g. "2 new PR comments from amy, bob"
   detail: string | null, // the failing checks, or the newest unread comment
   url: string,           // the PR or the Jira card to act on
-  at: string | null      // how long it has waited: oldest unread comment, else the card's last update
+  at: string | null,     // how long it has waited: oldest unread comment, else the card's last update
+  eventId?: string       // the event behind it (item.events[reason].id); the web UI notifies on a new entry or a new eventId
 }
 ```
 

@@ -173,6 +173,9 @@ export interface PrComment {
   author: string;
   body: string;
   createdAt: string | null | undefined;
+  // A GitHub bot account (user type Bot, or a [bot] login): never a human
+  // waiting on a reply (#173). Copilot comments as "Copilot", type Bot.
+  isBot?: boolean;
 }
 
 export interface Pr {
@@ -265,6 +268,16 @@ export interface AttentionEvent {
   actor: string | null;
 }
 
+// An ack (CardState.acks): the event id it was taken at, and that event's
+// time, or the data horizon when the event's time (or the event) was not
+// known. A different event re-raises only if it is not older than this, so
+// a fingerprint that falls back to an earlier event (the newest of two
+// change-requesting reviewers approves) does not bring back old news.
+export interface Ack {
+  id: string;
+  at: string | null;
+}
+
 export interface Item {
   key: string;
   summary: string;
@@ -331,6 +344,9 @@ export interface QueueEntry {
   // when the entry first appeared (State.queueSeen), else the card's last
   // update.
   at: string | null;
+  // The event behind the entry (AttentionEvent.id), when it has one: a
+  // newer event on an entry that never left is news to notify about.
+  eventId?: string;
 }
 
 // One of the user's open PRs that no card links to. It still feeds Needs
@@ -429,12 +445,16 @@ export interface Snapshot {
 export interface CardState {
   lastSeenPr: string | null;
   lastSeenJira: string | null;
-  // Acked state reasons (STATE_REASONS), each with the event id
-  // (AttentionEvent.id) it was acked at: the reason stays hidden while its
-  // event id is unchanged (applyAcks in classify.ts). '' adopts whatever
-  // event is current on the next healthy refresh: what a pre-#172
-  // ackedReasons entry loads as. Optional: absent until the first ack.
-  acks?: Record<string, string> | null;
+  // Acked state reasons (STATE_REASONS), each with the event it was acked
+  // at: the reason stays hidden until a newer event (applyAcks in
+  // classify.ts). An id of '' adopts the current event, unless that event is
+  // newer than the ack's time: what a pre-#172 ackedReasons entry loads as,
+  // and what an ack of an event with no known id records. Optional: absent
+  // until the first ack.
+  acks?: Record<string, Ack> | null;
+  // When reading this card's changelog last failed (refresh.ts
+  // detectStatusChanges): it is retried at most once an hour.
+  statusReadFailedAt?: string | null;
   // Last refresh at which the card was seen In Test or in Done (ISO time).
   // merged_not_in_test is suppressed when this is at or after the PR's
   // mergedAt: the card already went through QA for that merge, so being back
@@ -558,7 +578,7 @@ export interface State {
   // Seen-comment horizon and acked reasons for the user's own card-less
   // PRs, keyed by "owner/repo#n" (the card equivalent is CardState). Pruned
   // to the open card-less PRs on each refresh that fetched their repo.
-  ownPrs?: Record<string, { lastSeenPr: string | null; acks?: Record<string, string> | null }>;
+  ownPrs?: Record<string, { lastSeenPr: string | null; acks?: Record<string, Ack> | null }>;
   // When each state-reason entry (QueueEntry.id, e.g.
   // "KEY-1:ci_failing" or "owner/repo#n:ready_to_merge") first appeared,
   // used as its `at` so "waiting" counts from the reason, not the card's

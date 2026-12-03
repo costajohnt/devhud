@@ -175,7 +175,7 @@ test('sequential POSTs both persist (no lost update)', async () => {
   expect(other.status).toBe(200);
   const { loadState: loadStateFn } = await import('./state.ts');
   const state = loadStateFn(statePath);
-  expect(state.cards['P-1']!.acks).toEqual({ ci_failing: '' });
+  expect(state.cards['P-1']!.acks).toEqual({ ci_failing: { id: '', at: expect.any(String) } });
   expect(state.cards['P-2']!.lastSeenJira).not.toBeNull();
 });
 

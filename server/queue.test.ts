@@ -54,10 +54,10 @@ test('status events name who moved the card; QA rejection outranks everything bu
     item({ key: 'P-2', attention: ['ci_failing'], pr: prRef({ ciStatus: 'failing' }) }),
     item({ key: 'P-3', jiraUrl: 'https://jira/P-3', attention: ['qa_rejected'], events: { qa_rejected: ev } }),
   ), statuses);
-  expect(q.map(e => [e.id, e.priority, e.title, e.url])).toEqual([
-    ['P-3:qa_rejected', 1, 'P-3 sent back to In Progress by Kevin', 'https://jira/P-3'],
-    ['P-2:ci_failing', 2, 'CI failing on o/r#7', 'https://gh/pr/7'],
-    ['P-1:status_changed', 5, 'P-1 moved to Code Review by Kevin', 'https://jira/P-1'],
+  expect(q.map(e => [e.id, e.priority, e.title, e.url, e.eventId])).toEqual([
+    ['P-3:qa_rejected', 1, 'P-3 sent back to In Progress by Kevin', 'https://jira/P-3', '10'],
+    ['P-2:ci_failing', 2, 'CI failing on o/r#7', 'https://gh/pr/7', undefined],
+    ['P-1:status_changed', 5, 'P-1 moved to Code Review by Kevin', 'https://jira/P-1', '10'],
   ]);
 });
 
@@ -97,7 +97,7 @@ test('per-reason ack dismisses one entry, keeps the others, and rebuilds the que
   expect(state.snapshot!.needsAttention.map(e => e.reason)).toEqual(['ci_failing', 'new_jira_comments']);
 
   expect(applyAction({ state, config, type: 'ack', key: 'P-1', reason: 'ci_failing' })).toEqual({ ok: true, jiraStatus: 'In Progress' });
-  expect(cs.acks).toEqual({ ci_failing: '' });
+  expect(cs.acks).toEqual({ ci_failing: { id: '', at: expect.any(String) } });
   expect(state.snapshot!.needsAttention.map(e => e.reason)).toEqual(['new_jira_comments']);
 });
 

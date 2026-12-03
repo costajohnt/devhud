@@ -164,11 +164,13 @@ function AppContent() {
   // badge above only helps if the tab is on screen; this is what makes
   // leave-it-running mode work when it isn't. All the rules (skip the connect
   // replay, key-based rather than count-based, only while hidden) live in
-  // decideNotification — see notify.ts.
+  // decideNotification — see notify.ts. Keyed by entry and event, so a newer
+  // event on an entry that never left (another failing push, a newer
+  // comment) notifies too.
   const seenAttention = useRef<string[] | undefined>(undefined);
   useEffect(() => {
     if (!data) return;
-    const cards = data.needsAttention.map(e => ({ key: e.id, summary: `${e.key}: ${e.title}` }));
+    const cards = data.needsAttention.map(e => ({ key: e.eventId ? `${e.id}|${e.eventId}` : e.id, summary: `${e.key}: ${e.title}` }));
     const { fire, next } = decideNotification(seenAttention.current, cards, {
       enabled: notifyOn,
       permission: notificationPermission(),

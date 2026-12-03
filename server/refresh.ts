@@ -601,32 +601,42 @@ async function runRefresh({ config, state, quiet }: { config: Config; state: Sta
 // seenStatus), and only a card whose status moved has its changelog read,
 // to learn who moved it. Called only when this refresh's Jira fetch
 // answered: lastCards would compare stale with stale. A changelog that
-// can't be read raises nothing and leaves seenStatus alone, so the next
-// refresh tries again. The latest move decides: by the user, Jira
-// automation, an ignoreAuthors name or devhud's own auto-transition clears
+// can't be read raises nothing and leaves seenStatus alone, so it is
+// retried: an hour later, warning only the first time, so one card Jira
+// refuses doesn't cost a request and a log line every refresh. The latest
+// move decides: by the user, Jira automation, a workflow or system move
+// (no author), an ignoreAuthors name or devhud's own auto-transition clears
 // the card's status event; by anyone else it becomes the event, a QA
 // rejection when the card went from In Test (or Done) back to a pre-test
 // or To Do status. A card seen for the first time (new, or every card on
-// upgrade) is recorded, not raised. ponytail: a card that leaves and
-// returns to the same status between two refreshes is not seen; reading
-// every card's changelog each refresh would be the fix.
-export async function detectStatusChanges(config: Config, state: State, cards: Card[], read = fetchStatusChanges): Promise<void> {
+// upgrade) is recorded, not raised. Reads run 4 at a time. ponytail: a card
+// that leaves and returns to the same status between two refreshes is not
+// seen; reading every card's changelog each refresh would be the fix.
+const CHANGELOG_RETRY_MS = 60 * 60_000;
+export async function detectStatusChanges(config: Config, state: State, cards: Card[], read = fetchStatusChanges, nowMs = Date.now()): Promise<void> {
   const { statuses, accountId } = config.jira;
   const norm = (s: string) => s.trim().toLowerCase();
+  const moved: Card[] = [];
   for (const card of cards) {
     const cs = cardState(state, card.key);
     const seen = cs.seenStatus;
-    const now = { status: card.status, statusCategory: card.statusCategory };
-    if (seen && norm(seen.status) === norm(card.status)) continue;
-    if (!seen) { cs.seenStatus = now; continue; }
+    if (!seen) cs.seenStatus = { status: card.status, statusCategory: card.statusCategory };
+    else if (norm(seen.status) !== norm(card.status)
+      && !(cs.statusReadFailedAt && nowMs - Date.parse(cs.statusReadFailedAt) < CHANGELOG_RETRY_MS)) moved.push(card);
+  }
+  const detect = async (card: Card) => {
+    const cs = cardState(state, card.key);
+    const seen = cs.seenStatus!;
     let changes;
     try {
       changes = await read(config.jira, card.key);
     } catch (e) {
-      console.warn(`devhud: changelog of ${card.key} unreadable (${(e as Error).message}); retrying next refresh`);
-      continue;
+      if (!cs.statusReadFailedAt) console.warn(`devhud: changelog of ${card.key} unreadable (${(e as Error).message}); retrying hourly`);
+      cs.statusReadFailedAt = new Date(nowMs).toISOString();
+      return;
     }
-    cs.seenStatus = now;
+    delete cs.statusReadFailedAt;
+    cs.seenStatus = { status: card.status, statusCategory: card.statusCategory };
     const last = changes.at(-1);
     // Auto-transition POSTs with the configured Jira credentials, normally
     // the user's own account; the ledger covers a token of another account.
@@ -634,16 +644,19 @@ export async function detectStatusChanges(config: Config, state: State, cards: C
       id.startsWith(`${card.key}@`) && r.from !== undefined && Math.abs(Date.parse(r.at) - Date.parse(last.at)) < 10 * 60_000);
     // A newest move that doesn't land on the current status (a renamed
     // status, a changelog not yet written) has no known actor: no raise.
-    if (!last || !sameStatus(last.to, card.status) || last.authorId === accountId || last.automation || isIgnoredAuthor(last.author, config.ignoreAuthors ?? []) || byDevhud) {
+    if (!last || !last.authorId || !sameStatus(last.to, card.status) || last.authorId === accountId || last.automation || isIgnoredAuthor(last.author, config.ignoreAuthors ?? []) || byDevhud) {
       cs.statusEvent = null;
-      continue;
+      return;
     }
     const tested = sameStatus(seen.status, statuses.inTest) || isDone(seen, statuses);
     cs.statusEvent = {
       id: last.id, at: last.at, actor: last.author || null, from: seen.status, to: card.status,
       qaRejected: tested && (isPreTest(card, statuses) || isTodo(card, statuses)),
     };
-  }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, moved.length) }, async () => {
+    for (let card = moved.shift(); card; card = moved.shift()) await detect(card);
+  }));
 }
 
 // The filed list is a second Jira query with its own failure: it must not
@@ -727,7 +740,9 @@ async function readPrs(config: Config, state: State, cards: Card[]): Promise<{
 // keep it true on every poll. Only a moved updatedAt (a fresh enrichPr
 // result, which carries no flag) reopens the question. A last-known PR
 // with no enrichedAt at all (state written before the stamp existed)
-// takes the same one-time re-fetch.
+// takes the same one-time re-fetch, as does one enriched before #173 that
+// shows a review verdict without the review behind it (reviewedAt): its
+// review acks would otherwise be scoped to no event.
 async function enrichChanged(candidates: Pr[], previous: Map<string, Pr>, config: Config): Promise<{ errors: string[]; failedRepos: string[]; reused: number }> {
   const toEnrich: Pr[] = [];
   let reused = 0;
@@ -739,7 +754,8 @@ async function enrichChanged(candidates: Pr[], previous: Map<string, Pr>, config
     // re-check is replaced by its unflagged last-known row below, so the
     // next refresh tries again.)
     p.enrichConfirmed = true;
-    if (enrichmentUnconfirmed(last)) { toEnrich.push(p); continue; }
+    const noReviewEvent = (last.reviewState === 'changes_requested' || last.reviewState === 'approved') && !last.reviewedAt;
+    if (enrichmentUnconfirmed(last) || noReviewEvent) { toEnrich.push(p); continue; }
     p.comments = last.comments;
     if (p.reviewState !== 'review_required') copyReview(p, last);
     p.enriched = true;

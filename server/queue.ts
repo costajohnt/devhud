@@ -23,8 +23,11 @@ function entry(item: Item, reason: string, statuses: JiraStatuses, ledger?: Ledg
   const pr = item.pr;
   const prName = pr ? `${pr.repo}#${pr.number}` : '';
   if (!isReason(reason)) return null;
-  const base = { id: `${item.key}:${reason}`, kind: 'card' as const, key: item.key, summary: item.summary, reason, priority: REASONS[reason].priority as number, detail: null as string | null, at: item.updatedAt };
   const ev = item.events?.[reason];
+  const base = {
+    id: `${item.key}:${reason}`, kind: 'card' as const, key: item.key, summary: item.summary, reason, priority: REASONS[reason].priority as number, detail: null as string | null, at: item.updatedAt,
+    ...(ev?.id ? { eventId: ev.id } : {}),
+  };
   switch (reason) {
     case 'ci_failing':
       return pr && { ...base, title: `CI failing on ${prName}`, url: pr.url, detail: pr.ciNewFailures?.length ? pr.ciNewFailures.join(', ') : null };

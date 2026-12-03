@@ -97,6 +97,8 @@ test('enrichPr merges issue comments, review comments, and review bodies into on
     if (u.includes('/pulls/5/comments')) {
       return Promise.resolve({ ok: true, json: () => Promise.resolve([
         { user: { login: 'bob' }, body: 'review comment', created_at: '2026-01-01T00:00:00Z' },
+        // #184 review: Copilot is a bot by account type, not by login.
+        { user: { login: 'Copilot', type: 'Bot' }, body: 'nit', created_at: '2026-01-01T12:00:00Z' },
       ]) });
     }
     if (u.includes('/pulls/5/reviews')) {
@@ -110,8 +112,9 @@ test('enrichPr merges issue comments, review comments, and review bodies into on
   const cfg: GithubConfig = { token: 't', org: 'o', repos: [], username: 'me' };
   const result = await enrichPr(pr, cfg);
   // Oldest first: bob (Jan 1) -> alice (Jan 2) -> carol's review body (Jan 3).
-  expect(result.comments.map(c => c.author)).toEqual(['bob', 'alice', 'carol']);
-  expect(result.comments.map(c => c.body)).toEqual(['review comment', 'issue comment', 'lgtm']);
+  expect(result.comments.map(c => c.author)).toEqual(['bob', 'Copilot', 'alice', 'carol']);
+  expect(result.comments.map(c => c.body)).toEqual(['review comment', 'nit', 'issue comment', 'lgtm']);
+  expect(result.comments.map(c => c.isBot ?? false)).toEqual([false, true, false, false]);
   // CI came with discovery (the head commit rollup); enrichment never asks
   // check-runs and never touches it (#72).
   expect(result.ciStatus).toBe('passing');

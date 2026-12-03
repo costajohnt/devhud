@@ -2,7 +2,7 @@ import { cardState } from './state.ts';
 import { STATE_REASONS } from './classify.ts';
 import { QUEUE_REASONS, rebuildQueue } from './queue.ts';
 import { KEY_RE } from './writeback.ts';
-import type { State, Config, ActionResult, NewComment, AttentionEvent } from './types.ts';
+import type { Ack, State, Config, ActionResult, NewComment, AttentionEvent } from './types.ts';
 
 // "owner/repo#123". Has a slash and a '#', so it can never be __proto__ and
 // friends when used as a State.prs key.
@@ -37,12 +37,14 @@ export function seenThrough(horizon: string, previous: string | null | undefined
 // for (CardState.acks): a newer event raises the reason again (applyAcks in
 // classify.ts). Merged into, not overwriting, the earlier acks: a reason
 // already acked is hidden from attention and must stay acked. Comment
-// reasons never enter this map (the lastSeen watermarks govern those). A
-// snapshot from before #172 carries no events, so its ack records '' and
-// adopts the current event on the next refresh.
-const ackReasons = (prior: Record<string, string> | null | undefined, attention: string[], events: Record<string, AttentionEvent> | undefined): Record<string, string> | null => {
+// reasons never enter this map (the lastSeen watermarks govern those). The
+// ack keeps the event's time, or else the data horizon: whatever the user
+// saw happened by then. A snapshot from before #172 carries no events, so
+// its ack records '' and adopts the current event on the next refresh,
+// unless that event is newer than the horizon.
+const ackReasons = (prior: Record<string, Ack> | null | undefined, attention: string[], events: Record<string, AttentionEvent> | undefined, horizon: string): Record<string, Ack> | null => {
   const merged = { ...prior };
-  for (const r of attention) if (STATE_REASONS.includes(r)) merged[r] = events?.[r]?.id ?? '';
+  for (const r of attention) if (STATE_REASONS.includes(r)) merged[r] = { id: events?.[r]?.id ?? '', at: events?.[r]?.at ?? horizon };
   return Object.keys(merged).length ? merged : null;
 };
 
@@ -106,7 +108,7 @@ function applyActionToSnapshot({ state, type, key, reason }: {
       ps.lastSeenPr = seenThrough(dataHorizon(state), ps.lastSeenPr, u.newComments ?? [], 'github');
       u.newComments = [];
     } else {
-      ps.acks = ackReasons(ps.acks, [reason], u.events);
+      ps.acks = ackReasons(ps.acks, [reason], u.events, dataHorizon(state));
     }
     u.attention = u.attention.filter(r => r !== reason);
     return { ok: true, jiraStatus: null };
@@ -136,7 +138,7 @@ function applyActionToSnapshot({ state, type, key, reason }: {
     if (!item?.attention.includes(reason)) return { ok: true, jiraStatus: item?.jiraStatus ?? null };
     if (reason === 'new_pr_comments') cs.lastSeenPr = seenThrough(horizon, cs.lastSeenPr, item.newComments, 'github');
     else if (reason === 'new_jira_comments') cs.lastSeenJira = seenThrough(horizon, cs.lastSeenJira, item.newComments, 'jira');
-    else cs.acks = ackReasons(cs.acks, [reason], item.events);
+    else cs.acks = ackReasons(cs.acks, [reason], item.events, horizon);
     const source = reason === 'new_pr_comments' ? 'github' : reason === 'new_jira_comments' ? 'jira' : null;
     item.attention = item.attention.filter(r => r !== reason);
     if (source) item.newComments = item.newComments.filter(c => c.source !== source);
@@ -150,7 +152,7 @@ function applyActionToSnapshot({ state, type, key, reason }: {
   if (!item) return { ok: true, jiraStatus: null };
   // Record acked state-based reasons so classifyCard keeps them muted on
   // subsequent refreshes — see CardState.acks and ackReasons above.
-  cs.acks = ackReasons(cs.acks, item.attention, item.events);
+  cs.acks = ackReasons(cs.acks, item.attention, item.events, horizon);
   item.attention = [];
   item.newComments = [];
   return { ok: true, jiraStatus: item.jiraStatus };

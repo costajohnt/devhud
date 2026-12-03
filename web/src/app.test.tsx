@@ -425,6 +425,23 @@ test('a new Needs Attention entry on a hidden tab fires one notification', () =>
   expect(StubNotification.fired[0]!.tag).toBe('devhud-attention');
 });
 
+// #184 review: notifications keyed on the entry alone never fired for a newer
+// event on an entry that stayed (another failing push, a newer comment).
+test('a newer event on an entry that never left fires a notification', () => {
+  installNotification('granted');
+  localStorage.setItem('devhud-notify', '1');
+  remount();
+  setHidden(true);
+  const snapAt = (eventId: string, updatedAt: string) => snap({ updatedAt, needsAttention: [{ ...entry('P-1'), eventId }] });
+
+  act(() => { es().emit(snapAt('sha1', '2026-08-01T00:00:00Z')); }); // connect replay: baseline
+  act(() => { es().emit(snapAt('sha1', '2026-08-01T00:05:00Z')); });
+  expect(StubNotification.fired).toEqual([]);
+  act(() => { es().emit(snapAt('sha2', '2026-08-01T00:10:00Z')); });
+  expect(StubNotification.fired).toHaveLength(1);
+  expect(StubNotification.fired[0]!.body).toBe('P-1: CI failing on o/r#1');
+});
+
 test('nothing fires while the tab is visible', () => {
   installNotification('granted');
   localStorage.setItem('devhud-notify', '1');

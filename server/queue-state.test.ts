@@ -39,7 +39,7 @@ test('acks stick on a To Do card that has a linked PR', () => {
   build(state, [todo], [red]);
   build(state, [todo], [red]);
   expect(reasons(state)).not.toContain('P-1:ci_failing');
-  expect(cardState(state, 'P-1').acks).toEqual({ ci_failing: 'h1' });
+  expect(cardState(state, 'P-1').acks).toEqual({ ci_failing: { id: 'h1', at: expect.any(String) } });
 });
 
 // #172: acks are scoped to an event, so a card that leaves the board (Blocked,
@@ -104,7 +104,7 @@ test('acking two reasons on a card-less PR keeps both through a refresh', () => 
   expect(state.snapshot!.unlinkedPrs[0]!.newComments).toEqual([]);
   build(state, [], [own]);
   expect(reasons(state)).toEqual([]);
-  expect(state.ownPrs!['o/r#4']!.acks).toEqual({ ci_failing: 'h1', changes_requested: 'amy@2026-07-02T00:00:00Z' });
+  expect(state.ownPrs!['o/r#4']!.acks).toEqual({ ci_failing: { id: 'h1', at: expect.any(String) }, changes_requested: { id: 'amy@2026-07-02T00:00:00Z', at: expect.any(String) } });
 });
 
 // M6: the ownPrs <-> card sync and degraded handling had no tests.
@@ -137,7 +137,7 @@ test('a degraded repo keeps a card-less PR\'s acks instead of pruning them', () 
   // The PR's data is stale this refresh (its repo failed) and shows another
   // head: the ack must not be dropped (nor anything raised) on stale data.
   build(state, [], [red('h2')], { errors: { github: 'o/r: 502' } });
-  expect(state.ownPrs!['o/r#4']!.acks).toEqual({ ci_failing: 'h1' });
+  expect(state.ownPrs!['o/r#4']!.acks).toEqual({ ci_failing: { id: 'h1', at: expect.any(String) } });
   expect(reasons(state)).toEqual([]);
   // Healthy refresh with the new head: a newer event, raised.
   build(state, [], [red('h2')]);
@@ -184,7 +184,7 @@ test('an off-board card does not clear acks of a PR an on-board card still links
     applyAction({ state, config, type: 'ack', key: 'P-1', reason: 'ci_failing' });
     build(state, cards, [red]);
     build(state, cards, [red]);
-    expect(state.ownPrs!['o/r#4']!.acks, order).toEqual({ ci_failing: 'h1' });
+    expect(state.ownPrs!['o/r#4']!.acks, order).toEqual({ ci_failing: { id: 'h1', at: expect.any(String) } });
   }
 });
 
@@ -302,13 +302,13 @@ test('an action keeps first-seen times on the rebuilt queue', () => {
 // the changelog only for a card whose status moved since the last fetch.
 const change = (o: Partial<StatusChange> = {}): StatusChange =>
   ({ id: '100', to: 'In Progress', at: '2026-07-10T00:00:00.000Z', authorId: 'qa', author: 'Quinn', automation: false, ...o });
-const detect = async (state: ReturnType<typeof emptyState>, c: Card, changes: StatusChange[] | Error) => {
+const detect = async (state: ReturnType<typeof emptyState>, c: Card, changes: StatusChange[] | Error, nowMs = Date.parse('2026-07-20T00:00:00Z')) => {
   const reads: string[] = [];
   await detectStatusChanges(config, state, [c], async (_cfg, key) => {
     reads.push(key);
     if (changes instanceof Error) throw changes;
     return changes;
-  });
+  }, nowMs);
   build(state, [c], []);
   return reads;
 };
@@ -347,15 +347,45 @@ test('the user, Jira automation and devhud\'s own auto-transition never raise, a
   expect(reasons(state)).toEqual([]);
 });
 
-test('an unreadable changelog raises nothing and is retried; two moves between refreshes count from the last seen status', async () => {
+test('an unreadable changelog raises nothing and is retried hourly; two moves between refreshes count from the last seen status', async () => {
   const state = upgraded();
+  const t0 = Date.parse('2026-07-20T00:00:00Z');
   await detect(state, card({ status: 'In Test' }), []);
   // In Test -> In Progress -> Code Review, both by QA, while the read fails.
-  expect(await detect(state, card({ status: 'Code Review' }), new Error('Jira 503'))).toEqual(['P-1']);
+  expect(await detect(state, card({ status: 'Code Review' }), new Error('Jira 503'), t0)).toEqual(['P-1']);
   expect(reasons(state)).toEqual([]);
   expect(cardState(state, 'P-1').seenStatus!.status).toBe('In Test');
-  // Next refresh reads it: still a QA rejection, from In Test.
-  await detect(state, card({ status: 'Code Review' }), [change(), change({ id: '101', to: 'Code Review' })]);
+  // Not again within the hour (review of #184: a refused card cost a read
+  // and a warning every refresh).
+  expect(await detect(state, card({ status: 'Code Review' }), [change()], t0 + 59 * 60_000)).toEqual([]);
+  // An hour on it is read: still a QA rejection, from In Test.
+  await detect(state, card({ status: 'Code Review' }), [change(), change({ id: '101', to: 'Code Review' })], t0 + 60 * 60_000);
+  expect(cardState(state, 'P-1').statusReadFailedAt).toBeUndefined();
   expect(reasons(state)).toEqual(['P-1:qa_rejected']);
   expect(cardState(state, 'P-1').statusEvent).toMatchObject({ id: '101', from: 'In Test', to: 'Code Review', qaRejected: true });
+});
+
+// #184 review: a changelog entry with no author is a workflow post-function
+// or a system move, not a person: never raised.
+test('an authorless status change raises nothing', async () => {
+  const state = upgraded();
+  await detect(state, card({ status: 'In Test' }), []);
+  await detect(state, card(), [change({ authorId: '', author: '' })]);
+  expect(reasons(state)).toEqual([]);
+  expect(cardState(state, 'P-1').statusEvent).toBeNull();
+});
+
+test('changelog reads run at most 4 at a time', async () => {
+  const state = upgraded();
+  const cards = Array.from({ length: 9 }, (_, i) => card({ key: `P-${i + 1}` }));
+  for (const c of cards) cardState(state, c.key).seenStatus = { status: 'In Test', statusCategory: 'indeterminate' };
+  let running = 0, peak = 0;
+  await detectStatusChanges(config, state, cards, async () => {
+    peak = Math.max(peak, ++running);
+    await new Promise(r => setTimeout(r, 5));
+    running--;
+    return [change()];
+  });
+  expect(peak).toBe(4);
+  expect(cards.every(c => cardState(state, c.key).statusEvent?.qaRejected)).toBe(true);
 });

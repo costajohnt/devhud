@@ -1,5 +1,5 @@
-import type { AttentionEvent, AutoTransitionRecord, Card, Pr, CardState, JiraStatuses, StatusNames, NewComment, PrComment, JiraComment, Item, StatusGroup } from './types.ts';
-import { STATE_REASONS } from './reasons.ts';
+import type { Ack, AttentionEvent, AutoTransitionRecord, Card, Pr, CardState, JiraStatuses, StatusNames, NewComment, PrComment, JiraComment, Item, StatusGroup } from './types.ts';
+import { REASONS, STATE_REASONS, isReason } from './reasons.ts';
 // Derived from the reason table (reasons.ts); re-exported for existing importers.
 export { STATE_REASONS };
 
@@ -72,31 +72,46 @@ export function prAttention(pr: Pr, lastSeenPr: string | null | undefined, selfN
   if (pr.state === 'open' && pr.reviewState === 'changes_requested') raise('changes_requested', review);
   if (pr.state === 'open' && !pr.isDraft && pr.reviewState === 'approved' && pr.ciStatus === 'passing') raise('ready_to_merge', review);
   const newComments = (pr.comments ?? [])
-    .filter(c => !selfNames.has(c.author.toLowerCase()) && !isBotLogin(c.author) && !isIgnoredAuthor(c.author, ignoreAuthors) && after(c.createdAt, lastSeenPr))
+    .filter(c => !selfNames.has(c.author.toLowerCase()) && !c.isBot && !isBotLogin(c.author) && !isIgnoredAuthor(c.author, ignoreAuthors) && after(c.createdAt, lastSeenPr))
     .map(githubNewComment);
   if (newComments.length) raise('new_pr_comments', newestComment(newComments));
   return { attention, events, newComments };
 }
 
+// Is ISO time a after b? Parsed, since Jira and GitHub write different
+// offsets. Anything else (hand-written times) compares as strings: Date.parse
+// is lenient enough to read "T1" as a date.
+const iso = (s: string) => /^\d{4}-\d\d-\d\dT/.test(s) ? Date.parse(s) : NaN;
+const later = (a: string, b: string): boolean => {
+  const x = iso(a), y = iso(b);
+  return Number.isNaN(x) || Number.isNaN(y) ? a > b : x > y;
+};
+
 // Event-scoped acks (#172), shared by cards (classifyCard) and card-less PRs.
-// An acked state reason stays hidden while its event id is the one acked; a
-// different id is a newer event, so the ack is dropped and the reason shows
-// again. An ack of '' (a pre-#172 ack, or one taken before the event id was
-// known) adopts the current event. Acks outlive their reason clearing, so
-// CI flapping on one commit or a re-approval of the same review stays
-// quiet; only '' acks are dropped then, matching the old "forgotten once
-// clear" rule they came from. While the data is degraded nothing is
-// rewritten and every acked reason stays hidden: stale data must not
-// re-raise or adopt anything. Junk (non-state reasons, non-string ids from
-// a hand-edited file) is dropped.
-export function applyAcks(attention: string[], events: Events, acks: Record<string, string> | null | undefined, degraded: boolean): { visible: string[]; acks: Record<string, string> | null } {
-  const kept: Record<string, string> = {};
-  for (const [r, id] of Object.entries(acks ?? {})) {
-    if (!STATE_REASONS.includes(r) || typeof id !== 'string') continue;
-    const now = events[r]?.id;
-    if (degraded) kept[r] = id;
-    else if (now === undefined) { if (id) kept[r] = id; }
-    else if (!id || id === now) kept[r] = now;
+// An acked state reason stays hidden while its event is the one acked. A
+// different event re-raises it, unless both times are known and the
+// current event is not newer than the acked one: a fingerprint that falls
+// back to an earlier event (the newest of two change-requesting reviewers
+// approves, so the older request decides again) is old news. An ack of ''
+// (a pre-#172 ack, or one taken when the event id was unknown) adopts the
+// current event, except one newer than the ack. Acks outlive their reason
+// clearing, so CI flapping on one commit or a re-approval of the same review
+// stays quiet; only '' acks are dropped then, matching the old "forgotten
+// once clear" rule they came from. While PR data is degraded nothing a PR
+// feeds is rewritten and those acked reasons stay hidden: stale data must not
+// re-raise or adopt anything. Jira-only reasons don't read PR data, so they
+// follow the normal rule. Junk (non-state reasons, malformed acks from a
+// hand-edited file) is dropped.
+export function applyAcks(attention: string[], events: Events, acks: Record<string, Ack> | null | undefined, prDegraded: boolean): { visible: string[]; acks: Record<string, Ack> | null } {
+  const kept: Record<string, Ack> = {};
+  for (const [r, ack] of Object.entries(acks ?? {})) {
+    if (!isReason(r) || !STATE_REASONS.includes(r) || typeof ack?.id !== 'string' || (ack.at !== null && typeof ack.at !== 'string')) continue;
+    const e = events[r];
+    if (prDegraded && REASONS[r].source !== 'jira') kept[r] = ack;
+    else if (!e) { if (ack.id) kept[r] = ack; }
+    else if (e.id === ack.id) kept[r] = ack;
+    else if (e.at && ack.at) { if (!later(e.at, ack.at)) kept[r] = ack.id ? ack : { id: e.id, at: ack.at }; }
+    else if (!ack.id) kept[r] = { id: e.id, at: e.at ?? ack.at };
   }
   return { visible: attention.filter(r => !Object.hasOwn(kept, r)), acks: Object.keys(kept).length ? kept : null };
 }

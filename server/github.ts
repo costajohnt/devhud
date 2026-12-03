@@ -37,7 +37,7 @@ interface RawReview {
 }
 
 interface RawComment {
-  user?: { login?: string };
+  user?: { login?: string; type?: string };
   body?: string;
   created_at?: string;
   submitted_at?: string;
@@ -598,11 +598,15 @@ export async function enrichPr(pr: Pr, cfg: GithubConfig): Promise<Pr> {
     // approval or change request lived on a page that was never fetched.
     newestPages<RawReview>('reviews', `${base}/pulls/${pr.number}/reviews`, token),
   ]);
-  const comment = (c: RawComment): PrComment => ({ author: c.user?.login ?? '', body: c.body ?? '', createdAt: c.created_at ?? c.submitted_at });
+  // Bots by account type too: Copilot reviews as login "Copilot", type Bot.
+  const comment = (c: RawComment): PrComment => ({
+    author: c.user?.login ?? '', body: c.body ?? '', createdAt: c.created_at ?? c.submitted_at,
+    ...(c.user?.type === 'Bot' || isBotLogin(c.user?.login) ? { isBot: true } : {}),
+  });
   pr.comments = [
     ...issueComments.map(comment),
     ...reviewComments.map(comment),
-    ...reviews.filter(r => r.body).map(r => ({ author: r.user?.login ?? '', body: r.body ?? '', createdAt: r.submitted_at })),
+    ...reviews.filter(r => r.body).map(comment),
   ].sort((a, b) => (a.createdAt ?? '').localeCompare(b.createdAt ?? ''));
   // A pending review request (seen at discovery) outranks any earlier review.
   pr.reviewState = reviewStateFrom(pr.reviewState === 'review_required', reviews);

@@ -113,15 +113,15 @@ test('applyAction rejects a falsy or non-string key before touching state (cover
 test('ack records each state reason with the event it was shown for', () => {
   const state = stateWithItem();
   applyAction({ state, config, type: 'ack', key: 'P-1' });
-  expect(cardState(state, 'P-1').acks).toEqual({ ci_failing: 'sha1' });
+  expect(cardState(state, 'P-1').acks).toEqual({ ci_failing: { id: 'sha1', at: '2026-07-01T00:00:00Z' } });
 });
 
 test('ack merges into prior acks instead of overwriting them; no event id records empty', () => {
   const state = stateWithItem();
-  cardState(state, 'P-1').acks = { merged_not_in_test: 'o/r#1' };
+  cardState(state, 'P-1').acks = { merged_not_in_test: { id: 'o/r#1', at: null } };
   p1(state).attention = ['ci_failing', 'ready_to_merge'];
   applyAction({ state, config, type: 'ack', key: 'P-1' });
-  expect(cardState(state, 'P-1').acks).toEqual({ merged_not_in_test: 'o/r#1', ci_failing: 'sha1', ready_to_merge: '' });
+  expect(cardState(state, 'P-1').acks).toEqual({ merged_not_in_test: { id: 'o/r#1', at: null }, ci_failing: { id: 'sha1', at: '2026-07-01T00:00:00Z' }, ready_to_merge: { id: '', at: '2026-07-01T00:00:00Z' } });
 });
 
 test('ack with only comment-based attention records no acks', () => {
