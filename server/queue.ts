@@ -134,7 +134,6 @@ export function buildQueue(groups: StatusGroup[], statuses: JiraStatuses, review
     || a.key.localeCompare(b.key));
 }
 
-// Sets needsAttention and its deprecated alias `queue` (one release).
 export const rebuildQueue = (snap: Snapshot, statuses: JiraStatuses, seen: Record<string, string> | undefined, ledger?: Ledger): void => {
-  snap.needsAttention = snap.queue = buildQueue(snap.groups, statuses, snap.reviewRequests, snap.unlinkedPrs, seen, ledger);
+  snap.needsAttention = buildQueue(snap.groups, statuses, snap.reviewRequests, snap.unlinkedPrs, seen, ledger);
 };

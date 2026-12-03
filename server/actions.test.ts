@@ -18,7 +18,7 @@ function stateWithItem(overrides: Partial<Snapshot> = {}) {
   const state = emptyState();
   state.snapshot = {
     updatedAt: '2026-07-01T00:00:00Z',
-    errors: { jira: null, github: null }, needsAttention: [], queue: [], reviewRequests: [],
+    errors: { jira: null, github: null }, needsAttention: [], reviewRequests: [],
     groups: [{
       status: 'In Progress',
       items: [{
@@ -57,8 +57,8 @@ test('a per-reason ack clears only that reason and keeps the card where it is', 
   expect(p1(state).attention).toEqual(['merged_not_in_test']);
   expect(p1(state).newComments).toEqual([]);
   expect(state.snapshot!.needsAttention.map(e => e.id)).toEqual(['P-1:merged_not_in_test']);
-  // The deprecated alias carries the same list for one release.
-  expect(state.snapshot!.queue).toBe(state.snapshot!.needsAttention);
+  // The pre-#172 `queue` alias is gone (0.3.0).
+  expect(state.snapshot).not.toHaveProperty('queue');
 });
 
 // Manual pins went with the bucket board (#171).

@@ -203,7 +203,7 @@ export function buildSnapshot({ cards, prs, state, config, errors, degradedPrRep
     updatedAt: new Date().toISOString(),
     dataAsOf,
     errors: { jira: errors.jira ?? null, github: errors.github ?? null },
-    groups, needsAttention, queue: needsAttention, reviewRequests: requests,
+    groups, needsAttention, reviewRequests: requests,
     unlinkedPrs,
     // Done page and counter both come from the lifetime ledger, so they agree
     // by construction. Deriving the count from a single refresh made it shrink

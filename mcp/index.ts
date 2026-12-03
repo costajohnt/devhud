@@ -12,7 +12,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { loadConfig } from '../server/config.ts';
-import { boardStatus, needsAttention, todoList, doRefresh, ackCard, cardComments, transitionCard, commentCard, commentPr } from './handlers.ts';
+import { boardStatus, needsAttention, doRefresh, ackCard, cardComments, transitionCard } from './handlers.ts';
 import type { Ctx } from './handlers.ts';
 import type { Config } from '../server/types.ts';
 
@@ -40,7 +40,7 @@ server.registerTool(
     title: 'Board status',
     description:
       'Returns the full current board snapshot: every active card grouped by Jira status (groups, in ' +
-      'workflow order, each { status, items }), the ranked Needs Attention list (needsAttention; `queue` is a deprecated copy), review requests, card-less open PRs ' +
+      'workflow order, each { status, items }), the ranked Needs Attention list (needsAttention), review requests, card-less open PRs ' +
       '(unlinkedPrs), the newest completed cards (doneCards, at most 20; doneTotal counts all) and recent activity. ' +
       'This is a read of the last computed snapshot, not a live fetch, so call `refresh` first if you ' +
       'need up-to-the-minute Jira/GitHub data. For "what needs me", prefer `needs_attention`. Card summaries and ' +
@@ -73,20 +73,6 @@ server.registerTool(
   { title: 'Needs Attention', description: NEEDS_ATTENTION_DESCRIPTION, inputSchema: {} },
   async () => {
     const result = await needsAttention(ctx);
-    return 'error' in result ? errorText(result.error) : text(result);
-  },
-);
-
-// The pre-#172 name, kept for one release.
-server.registerTool(
-  'todo_list',
-  {
-    title: 'TODO queue (deprecated)',
-    description: 'Deprecated alias of `needs_attention`, returned as `queue`; use `needs_attention`. ' + NEEDS_ATTENTION_DESCRIPTION,
-    inputSchema: {},
-  },
-  async () => {
-    const result = await todoList(ctx);
     return 'error' in result ? errorText(result.error) : text(result);
   },
 );
@@ -151,15 +137,13 @@ server.registerTool(
 );
 
 // --- Write-back tools ---
-// These are REAL mutations of Jira/GitHub, gated by writeEnabled in
-// config.json (server/writeback.ts's checkWriteGate refuses otherwise) and
-// always a no-op in demo mode. Because this is an MCP tool, not a UI with a
-// confirm dialog, the approval gate has to be behavioral: every description
-// below explicitly tells the model to draft the content, show it to the
-// user, and wait for explicit approval in conversation before calling the
-// tool — never call these speculatively or as a side effect of some other
-// request (mirrors oss-autopilot's draft-then-post pattern for PR/issue
-// comments).
+// These are REAL mutations of Jira, gated by writeEnabled in config.json
+// (server/writeback.ts's checkWriteGate refuses otherwise) and always a
+// no-op in demo mode. Because this is an MCP tool, not a UI with a confirm
+// dialog, the approval gate has to be behavioral: every description below
+// explicitly tells the model to show the action to the user and wait for
+// explicit approval in conversation before calling the tool — never call
+// these speculatively or as a side effect of some other request.
 
 server.registerTool(
   'transition_card',
@@ -179,49 +163,6 @@ server.registerTool(
   },
   async ({ key, status }) => {
     const result = await transitionCard({ ...ctx, key, status });
-    return 'error' in result ? errorText(result.error) : text(result);
-  },
-);
-
-server.registerTool(
-  'comment_card',
-  {
-    title: 'Comment on a Jira card',
-    description:
-      'Posts a plain-text comment on a Jira issue. This is a REAL write to Jira — gated by writeEnabled ' +
-      'in config.json (refuses with a clear error otherwise) and always a no-op in demo mode. Draft the ' +
-      'exact comment text and show it to the user in your response before calling this tool; only call ' +
-      'it after the user has explicitly approved that exact wording in conversation. Never post ' +
-      'speculatively.',
-    inputSchema: {
-      key: z.string().describe('Jira issue key, e.g. "PROJ-123"'),
-      body: z.string().describe('Plain-text comment body (wrapped in a minimal ADF doc before posting)'),
-    },
-  },
-  async ({ key, body }) => {
-    const result = await commentCard({ ...ctx, key, body });
-    return 'error' in result ? errorText(result.error) : text(result);
-  },
-);
-
-server.registerTool(
-  'comment_pr',
-  {
-    title: 'Comment on a GitHub PR',
-    description:
-      'Posts a plain-text comment on a GitHub pull request (issue-comments API). This is a REAL write ' +
-      'to GitHub — gated by writeEnabled in config.json (refuses with a clear error otherwise) and ' +
-      'always a no-op in demo mode. Draft the exact comment text and show it to the user in your ' +
-      'response before calling this tool; only call it after the user has explicitly approved that ' +
-      'exact wording in conversation. Never post speculatively.',
-    inputSchema: {
-      repo: z.string().describe('org/repo, e.g. "acme/webapp"'),
-      number: z.number().describe('PR number'),
-      body: z.string().describe('Plain-text comment body'),
-    },
-  },
-  async ({ repo, number, body }) => {
-    const result = await commentPr({ ...ctx, repo, number, body });
     return 'error' in result ? errorText(result.error) : text(result);
   },
 );

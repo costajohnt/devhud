@@ -6,18 +6,17 @@
 // Gated hard, on by nobody by default: config.writeEnabled must be true,
 // and demo mode always refuses regardless of the flag (there's nothing
 // real to write to). See checkWriteGate/performWrite below — every write
-// path (POST /api/write, the CLI's transition/comment/pr-comment commands,
-// the MCP write tools) goes through performWrite() so the gate and the
-// post-write refresh can't drift between callers, mirroring applyAction's
-// role for ack.
+// path (POST /api/write, the CLI's transition command, the MCP write tools)
+// goes through performWrite() so the gate and the post-write refresh can't
+// drift between callers, mirroring applyAction's role for ack.
 import { createHash } from 'node:crypto';
 import { refresh } from './refresh.ts';
-import { DEFAULT_AUTO_TRANSITION, loadConfig, qualifyRepo } from './config.ts';
-import { fetchBranches, resolveIdentity } from './github.ts';
+import { DEFAULT_AUTO_TRANSITION, loadConfig } from './config.ts';
+import { fetchBranches } from './github.ts';
 import { mentions } from './link.ts';
 import { autoStartId, autoTransitionId, hasQaInstructions, isAutoStartId, isBlocked, isCanceled, isDone, isPreTest, isTodo, primaryStatus, sameStatus } from './classify.ts';
 import { adfToText, basicAuth, fetchStatusChanges, jiraFetch, statusCategory, type AdfNode } from './jira.ts';
-import type { AutoTransitionConfig, AutoTransitionRecord, Card, Config, Item, JiraConfig, GithubConfig, Pr, Snapshot, State, StatusNames, WriteGateResult, WriteResult } from './types.ts';
+import type { AutoTransitionConfig, AutoTransitionRecord, Card, Config, Item, JiraConfig, Pr, Snapshot, State, StatusNames, WriteGateResult, WriteResult } from './types.ts';
 
 interface JiraTransition {
   id: string;
@@ -40,9 +39,9 @@ function adfParagraph(paragraphText: string) {
 /**
  * Minimal ADF (Atlassian Document Format) doc from plain text: blank lines
  * (\n\n or more) become paragraph breaks, single \n becomes a hardBreak
- * within a paragraph. No formatting beyond that — this exists to make a
- * multi-line comment/description readable in Jira's UI, not to support
- * markdown or rich text.
+ * within a paragraph. No formatting beyond that: this exists to make the
+ * auto-transition QA block (appendToAdf) readable in Jira's UI, not to
+ * support markdown or rich text.
  */
 export function buildAdfDoc(text: string) {
   // Normalize Windows (\r\n) and old-Mac (\r) line endings to \n before
@@ -129,41 +128,6 @@ export function appendToAdf(doc: AdfNode | null | undefined, text: string) {
   return { ...(doc ?? {}), type: 'doc', version: 1, content: existing.length ? [...existing, { type: 'rule' }, ...added] : added };
 }
 
-// Resolves with the new comment's id when Jira's response carries one (it
-// does: POST /issue/{key}/comment returns the created comment), so
-// performWrite can record it in State.postedCommentIds (L3). A response body
-// that isn't JSON is not an error — the comment was created either way.
-export async function commentCard(cfg: JiraConfig, key: string, body: string): Promise<{ commentId?: string }> {
-  // See transitionCard: belt-and-braces encodeURIComponent, key is already
-  // validated by performWrite before reaching this function.
-  const url = new URL(`/rest/api/3/issue/${encodeURIComponent(key)}/comment`, cfg.baseUrl);
-  const res = await jiraFetch(url, basicAuth(cfg), { body: buildAdfDoc(body) });
-  let id: unknown;
-  try { id = ((await res.json()) as { id?: unknown } | null)?.id; } catch { id = undefined; }
-  return id != null && id !== '' ? { commentId: String(id) } : {};
-}
-
-// Bound on State.postedCommentIds: only recent comments can still sit in a
-// card's fetched comment list, so older ids are dead weight.
-export const POSTED_COMMENT_IDS_MAX = 200;
-
-export function recordPostedComment(state: State, id: string): void {
-  const ids = (state.postedCommentIds ?? []).filter(x => x !== id);
-  ids.push(id);
-  state.postedCommentIds = ids.slice(-POSTED_COMMENT_IDS_MAX);
-}
-
-export async function commentPr(cfg: GithubConfig, repo: string, number: number, body: string): Promise<Record<string, never>> {
-  const res = await fetch(`https://api.github.com/repos/${repo}/issues/${number}/comments`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${resolveIdentity(cfg, repo).token}`, Accept: 'application/vnd.github+json', 'content-type': 'application/json' },
-    body: JSON.stringify({ body }),
-    signal: AbortSignal.timeout(30_000),
-  });
-  if (!res.ok) throw new Error(`GitHub ${res.status}: ${(await res.text()).slice(0, 200)}`);
-  return {};
-}
-
 // Demo mode has nothing real to write to, so it always refuses regardless
 // of writeEnabled — but that's not an error state (nothing is misconfigured),
 // so callers get a "stub success" shape ({ blocked: true, demo: true, ... })
@@ -180,23 +144,18 @@ export function checkWriteGate(config: Pick<Config, 'demo' | 'writeEnabled'>): W
   return { blocked: false };
 }
 
-const WRITE_TYPES = ['transition', 'comment', 'pr_comment'];
+const WRITE_TYPES = ['transition'];
 
 // Jira issue key: one or more letters/digits/underscores starting with a
 // letter, a dash, then digits (e.g. "PROJ-123"). Rejects anything that
 // could smuggle a path segment (e.g. "PROJ-1/../x") into the URL built in
-// transitionCard/commentCard below.
+// transitionCard below.
 export const KEY_RE = /^[A-Za-z][A-Za-z0-9_]*-\d+$/;
-// "org/repo" — word chars, dots, and dashes only, exactly one slash.
-const REPO_RE = /^[\w.-]+\/[\w.-]+$/;
 
 export interface PerformWriteArgs {
   state: State;
   type: string;
   key?: string;
-  repo?: string;
-  number?: number;
-  body?: string;
   status?: string;
   refreshFn?: typeof refresh;
   configPath?: string;
@@ -224,31 +183,22 @@ export interface PerformWriteArgs {
 // There is no `config` argument: the gate reads a fresh config from disk
 // instead of trusting a possibly-stale in-memory one.
 export async function performWrite({
-  state, type, key, repo, number, body, status,
+  state, type, key, status,
   refreshFn = refresh, configPath, loadConfigFn = loadConfig, source,
 }: PerformWriteArgs): Promise<WriteResult> {
   if (!WRITE_TYPES.includes(type)) {
     return { error: `unknown write type "${type}"`, status: 400 };
   }
-  // HTTP and MCP callers can send any JSON shape; the Jira/GitHub calls
-  // below assume strings (audit L3).
-  if ([key, repo, body, status].some(v => v !== undefined && typeof v !== 'string')) {
-    return { error: 'key, repo, body and status must be strings', status: 400 };
+  // HTTP and MCP callers can send any JSON shape; the Jira calls below
+  // assume strings (audit L3).
+  if ([key, status].some(v => v !== undefined && typeof v !== 'string')) {
+    return { error: 'key and status must be strings', status: 400 };
   }
   if (type === 'transition' && (!key || !status)) {
     return { error: 'transition requires key and status', status: 400 };
   }
-  if (type === 'comment' && (!key || !body)) {
-    return { error: 'comment requires key and body', status: 400 };
-  }
-  if (type === 'pr_comment' && (!repo || !number || !body)) {
-    return { error: 'pr_comment requires repo, number, and body', status: 400 };
-  }
-  if ((type === 'transition' || type === 'comment') && !KEY_RE.test(key ?? '')) {
+  if (type === 'transition' && !KEY_RE.test(key ?? '')) {
     return { error: `invalid Jira issue key "${key}"`, status: 400 };
-  }
-  if (type === 'pr_comment' && (!REPO_RE.test(repo ?? '') || !Number.isInteger(number))) {
-    return { error: `invalid repo "${repo}" or PR number`, status: 400 };
   }
 
   // Re-read config from disk fresh on every write (not the possibly-
@@ -280,36 +230,19 @@ export async function performWrite({
     return { error: 'MCP write-back disabled; set mcpWriteEnabled: true in config.json to let MCP tools write (writeEnabled alone covers the CLI)', status: 403 };
   }
 
-  // Scope, not just shape: KEY_RE/REPO_RE stop URL smuggling, but the trust
+  // Scope, not just shape: KEY_RE stops URL smuggling, but the trust
   // question for the MCP surface is "is this a resource this dashboard
   // manages" — board text is attacker-adjacent (see mcp/handlers.ts's
   // UNTRUSTED_TEXT_NOTE), and without this a prompt-injected agent with
-  // writeEnabled on could transition/comment ANY issue or repo the tokens
-  // reach. Checked against the fresh liveConfig, same as the gate.
-  if ((type === 'transition' || type === 'comment') && !key!.startsWith(`${liveConfig.jira.projectKey}-`)) {
+  // writeEnabled on could transition ANY issue the tokens reach. Checked
+  // against the fresh liveConfig, same as the gate.
+  if (type === 'transition' && !key!.startsWith(`${liveConfig.jira.projectKey}-`)) {
     return { error: `key "${key}" is outside the configured project ${liveConfig.jira.projectKey}`, status: 403 };
-  }
-  // Same normalization rule as fetchPrs (github.ts): a repos[] entry may
-  // already be fully qualified ("otherorg/svc"); only bare names get the
-  // configured org prefixed.
-  if (type === 'pr_comment' && !liveConfig.github.repos.some(r => qualifyRepo(r, liveConfig.github.org) === repo)) {
-    return { error: `repo "${repo}" is not in the configured github.repos list`, status: 403 };
   }
 
   let result: { transitionedTo?: string };
   try {
-    if (type === 'transition') result = await transitionCard(liveConfig.jira, key!, status);
-    else if (type === 'comment') {
-      // Record the id before the post-write refresh below so that refresh
-      // already excludes it from the own-reply watermark (L3). Every write
-      // path persists `state` afterwards: the server saves its in-memory
-      // state, and CLI/MCP direct mode (ops.ts opWrite) saves the state it
-      // loaded from disk. Best-effort: if that save is blocked the id is
-      // lost and the comment counts as the user's own reply, as before.
-      const { commentId } = await commentCard(liveConfig.jira, key!, body!);
-      if (commentId) recordPostedComment(state, commentId);
-      result = {};
-    } else result = await commentPr(liveConfig.github, repo!, number!, body!);
+    result = await transitionCard(liveConfig.jira, key!, status);
   } catch (e) {
     return { error: (e as Error).message, status: 502 };
   }

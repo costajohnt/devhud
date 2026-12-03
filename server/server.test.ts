@@ -30,7 +30,7 @@ function boardItem(overrides: Partial<Item> = {}): Item {
 
 function makeSnapshot(overrides: Partial<Snapshot> = {}): Snapshot {
   return {
-    updatedAt: 'x', errors: { jira: null, github: null }, needsAttention: [], queue: [], reviewRequests: [],
+    updatedAt: 'x', errors: { jira: null, github: null }, needsAttention: [], reviewRequests: [],
     groups: [], filed: [], unlinkedPrs: [],
     doneCards: [], doneTotal: 0, newlyDone: [], recentActivity: [],
     prLog: [],
@@ -215,7 +215,7 @@ test('unknown /api/* path returns 404 JSON instead of falling through to the SPA
 
 test('POST /api/write is refused 403 when writeEnabled is false (the default)', async () => {
   const res = await fetch(`${base}/api/write`, { method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ type: 'comment', key: 'P-1', body: 'hi' }) });
+    body: JSON.stringify({ type: 'transition', key: 'P-1', status: 'Done' }) });
   expect(res.status).toBe(403);
   const d = await res.json();
   expect(d.error).toBe('write-back disabled; set writeEnabled: true in config.json');
@@ -234,7 +234,7 @@ test('POST /api/write body cannot smuggle a config/state override to bypass the 
   // "config" key shadow the server's real config object and flip its own
   // gate open. writeEnabled is false on this test server; it must stay 403.
   const res = await fetch(`${base}/api/write`, { method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ type: 'comment', key: 'P-1', body: 'hi', config: { writeEnabled: true, demo: false }, state: {} }) });
+    body: JSON.stringify({ type: 'transition', key: 'P-1', status: 'Done', config: { writeEnabled: true, demo: false }, state: {} }) });
   expect(res.status).toBe(403);
   expect((await res.json()).error).toBe('write-back disabled; set writeEnabled: true in config.json');
 });
@@ -788,15 +788,15 @@ test('a content-identical action broadcast is forced through suppression as a fu
 
 test('POST /api/write broadcasts the refreshed snapshot after a successful write', async () => {
   const { server: s2, base: b2 } = await startServer({ writeEnabled: true });
-  // Stub every outbound call performWrite makes (the Jira comment POST and
+  // Stub every outbound call performWrite makes (the Jira transition GET/POST and
   // the post-write refresh's Jira/GitHub reads) with benign empty JSON.
   const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-    { ok: true, status: 200, headers: { get: () => null }, json: async () => ({}) } as unknown as Response,
+    { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ transitions: [{ id: '1', to: { name: 'Done' } }] }) } as unknown as Response,
   );
   try {
     const events = await openEvents(b2);
     const seeded = await events.next(); // connect replay
-    const res = await postJson(b2, '/api/write', { type: 'comment', key: 'PROJ-1', body: 'hi' });
+    const res = await postJson(b2, '/api/write', { type: 'transition', key: 'PROJ-1', status: 'Done' });
     expect(res.status).toBe(200);
     const snap = await events.next(); // the write path's forced broadcast
     expect(snap.updatedAt).not.toBe(seeded.updatedAt); // post-write refresh rebuilt it
@@ -940,36 +940,39 @@ test('readBody caps on bytes, not UTF-16 units', async () => {
   expect(await q).toEqual({ s: '\u20ac'.repeat(1000) });
 });
 
-// Audit 2026-10-29: a successful Jira/GitHub write whose local save then
-// failed returned a generic 500, inviting a retry that double-posts. It now
+// Audit 2026-10-29: a successful Jira write whose local save then
+// failed returned a generic 500, inviting a retry that writes twice. It now
 // answers 200 with the save error, as direct mode (ops.ts) already did.
 test('POST /api/write: a write that succeeded but could not be saved answers 200 with saveBlockedError', async () => {
   await new Promise<void>((resolve, reject) => server.close(e => e ? reject(e) : resolve()));
   const started = await startServer({ writeEnabled: true });
   server = started.server;
   const realFetch = globalThis.fetch;
-  const posted: string[] = [];
+  const calls: { method: string; url: string }[] = [];
   vi.stubGlobal('fetch', (url: string | URL, init?: RequestInit) => {
     const u = String(url);
     if (u.startsWith(started.base)) return realFetch(url, init);
-    if (u.includes('/rest/api/3/issue/PROJ-1/comment')) {
-      posted.push(u);
-      return Promise.resolve(new Response(JSON.stringify({ id: 'c1' }), { status: 201, headers: { 'content-type': 'application/json' } }));
-    }
-    return Promise.resolve(new Response('{}', { status: 500 }));
+    const method = (init?.method ?? 'GET').toUpperCase();
+    calls.push({ method, url: u });
+    // GET /transitions returns the list; everything else (POST transition, refresh) returns ok empty JSON.
+    const body = u.includes('/transitions') && method === 'GET'
+      ? JSON.stringify({ transitions: [{ id: '1', to: { name: 'Done' } }] })
+      : '{}';
+    return Promise.resolve(new Response(body, { status: 200, headers: { 'content-type': 'application/json' } }));
   });
   const stateDir = dirname(started.statePath);
   chmodSync(stateDir, 0o500); // saveState's temp file can't be created
   try {
     const r = await realFetch(`${started.base}/api/write`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ type: 'comment', key: 'PROJ-1', body: 'hi' }),
+      body: JSON.stringify({ type: 'transition', key: 'PROJ-1', status: 'Done' }),
     });
     expect(r.status).toBe(200);
     const j = await r.json() as { ok?: boolean; saveBlockedError?: string };
     expect(j.ok).toBe(true);
     expect(j.saveBlockedError).toBeTruthy();
-    expect(posted).toHaveLength(1);
+    // Exactly one transition POST: the save failure must not trigger a retry.
+    expect(calls.filter(c => c.method === 'POST' && c.url.includes('/transitions'))).toHaveLength(1);
   } finally {
     chmodSync(stateDir, 0o700);
     vi.unstubAllGlobals();

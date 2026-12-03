@@ -178,9 +178,10 @@ export function classifyCard({ card, pr, cs, statuses, username, usernames, igno
   // When absent, only the single `username` is treated as self (legacy path).
   usernames?: string[];
   ignoreAuthors?: string[];
-  // Ids of Jira comments the dashboard's own write-back posted (State.
-  // postedCommentIds). They carry the user's accountId but are not a reply
-  // the user typed, so they must not advance the own-reply watermark (L3).
+  // Ids of Jira comments posted by the comment write-back of older versions
+  // (State.postedCommentIds, legacy-only since #177). They carry the user's
+  // accountId but are not a reply the user typed, so they must not advance
+  // the own-reply watermark (L3).
   postedCommentIds?: readonly string[];
   // Injectable clock for the reachedTestAt stamp below.
   now?: string;
@@ -215,8 +216,9 @@ export function classifyCard({ card, pr, cs, statuses, username, usernames, igno
   // alongside the explicit ack: replying is the resolution of "somebody is
   // waiting on you", so third-party comments older than that reply no longer
   // count as new. A comment that lands after the reply flags again (#85).
-  // Comments posted by write-back (MCP/CLI/dashboard) are excluded: an
-  // agent's automated "PR updated" note must not silently answer QA (L3).
+  // Comments posted by older versions' comment write-back (legacy
+  // postedCommentIds) are excluded: an agent's automated "PR updated" note
+  // must not silently answer QA (L3).
   const posted = new Set(postedCommentIds);
   let seenJira = cs.lastSeenJira;
   for (const c of card.comments ?? []) {

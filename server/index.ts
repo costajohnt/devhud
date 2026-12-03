@@ -380,13 +380,13 @@ export function createServer({ config, statePath, webDist, configPath, refreshFn
         // Explicit destructure, not `...body`: a spread would let a client
         // smuggle arbitrary keys (e.g. "config"/"state") into performWrite's
         // named parameters, potentially overriding config/state entirely.
-        const { type, key, repo, number, body: text, status, source } = body as {
-          type?: string; key?: string; repo?: string; number?: number; body?: string; status?: string; source?: unknown;
+        const { type, key, status, source } = body as {
+          type?: string; key?: string; status?: string; source?: unknown;
         };
-        const result = await performWrite({ state, type: type ?? '', key, repo, number, body: text, status, configPath, source: source === 'mcp' ? 'mcp' : undefined });
+        const result = await performWrite({ state, type: type ?? '', key, status, configPath, source: source === 'mcp' ? 'mcp' : undefined });
         if ('error' in result) return send(result.status ?? 400, { error: result.error });
-        // The write already happened in Jira/GitHub: a failed local save must
-        // not turn into a 500 that invites a retry (and a double post). Same
+        // The write already happened in Jira: a failed local save must
+        // not turn into a 500 that invites a retry (and a second write). Same
         // treatment as direct mode in ops.ts.
         let saveBlockedError: string | undefined;
         if (!('demo' in result && result.demo)) {

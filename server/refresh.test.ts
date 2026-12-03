@@ -92,7 +92,8 @@ test('a Blocked card is grouped without attention even with a red PR or unseen c
   const p = buildSnapshot({ cards, prs: [pr({ branch: 'PROJ-B-x', ciStatus: 'failing' })], state: emptyState(), config, errors: {} });
   expect(keysByStatus(p)).toEqual([['Blocked', ['PROJ-B']]]);
   expect(all(p)[0]).toMatchObject({ attention: [], newComments: [], pr: { number: 1 } });
-  expect(p.queue).toEqual([]);
+  expect(p.needsAttention).toEqual([]);
+  expect(p).not.toHaveProperty('queue'); // pre-#172 alias, removed in 0.3.0
 });
 
 // #172/#173: acks are event-scoped, so a Blocked card keeps them; the one
@@ -114,7 +115,7 @@ test('an assigned card in the To Do category is grouped without attention', () =
   const p = buildSnapshot({ cards, prs: [], state: emptyState(), config, errors: {} });
   expect(keysByStatus(p)).toEqual([['Assigned', ['PROJ-A']]]);
   expect(all(p)[0]!.attention).toEqual([]);
-  expect(p.queue).toEqual([]);
+  expect(p.needsAttention).toEqual([]);
 });
 
 test('a Jira-done card lands in doneCards with a matching doneTotal, celebrated once, and off the board', () => {
@@ -483,7 +484,7 @@ test('demo mode builds populated snapshot without network', async () => {
   const boardCount = all(p).length;
   expect(boardCount).toBeGreaterThan(0);
   expect(p.groups.map(g => g.status)).toEqual(expect.arrayContaining(['To Do', 'Blocked', 'In Progress', 'In Test']));
-  expect(p.queue.length).toBeGreaterThan(0);
+  expect(p.needsAttention.length).toBeGreaterThan(0);
   expect(p.doneCards.length).toBeGreaterThan(0);   // Jira-done cards drive the Done page
   expect(p.newlyDone.length).toBeGreaterThan(0);
   expect(p.unlinkedPrs.length).toBeGreaterThan(0);
@@ -875,7 +876,7 @@ test('review requests: a failed fetch keeps the last list; a clean fetch prunes 
   vi.mocked(fetchReviewRequests).mockResolvedValueOnce({ requests: [req], errors: [], failedRepos: [] });
   const first = await refresh({ config, state, quiet: true });
   expect(first.reviewRequests.map(r => r.id)).toEqual(['o/r#9']);
-  expect(first.queue.map(e => e.id)).toContain('o/r#9:review_requested');
+  expect(first.needsAttention.map(e => e.id)).toContain('o/r#9:review_requested');
   expect(Object.keys(state.prs)).toEqual(['o/r#9']);
 
   vi.mocked(fetchReviewRequests).mockResolvedValueOnce({ requests: [], errors: ['review requests (me): 502'], failedRepos: ['o/r'] });

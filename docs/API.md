@@ -4,7 +4,7 @@ devhud exposes a small local HTTP API on `127.0.0.1` (loopback only, not reachab
 
 ## Authentication
 
-Loopback alone would let any local principal that can reach the port read the board and, with `writeEnabled`, write to Jira/GitHub as you. So:
+Loopback alone would let any local principal that can reach the port read the board and, with `writeEnabled`, write to Jira as you. So:
 
 - **API token.** The server makes a fresh random token on every start and writes it to `data/api-token` (mode 600, next to `state.json`) once it holds its port; it is never printed or put in a URL. The CLI and MCP server read it from there and send it as the `x-devhud-token` header on every request. Anything without a valid token or session gets `401 { "error": "missing or invalid devhud token; ..." }`.
 - **Browser session.** The dashboard never sees the token. `devhud open` (holding the token) asks `POST /api/login-code` for a one-time 60-second code and opens the page with it; the page trades the code at `POST /api/session` for a session, keeps it in localStorage (scoped to this port, unlike a cookie) and sends it as the `x-devhud-session` header. `GET /api/events` also accepts `?session=` because EventSource cannot set headers; the request log drops query strings. A code claimed a second time within five minutes revokes the session its first claim produced. At most 32 sessions are kept; the oldest is dropped.
@@ -54,7 +54,7 @@ This is what makes the web UI live: the client holds one `EventSource` open inst
 
 ## POST /api/refresh
 
-Fetches fresh data from Jira and GitHub (or generates canned data in demo mode, see Demo Mode below), rebuilds the snapshot, persists state to disk, and returns the new snapshot. The server's own scheduled loop runs this same pipeline on an interval, and `POST /api/write` also reaches Jira/GitHub — this is just the only way to *request* a fetch.
+Fetches fresh data from Jira and GitHub (or generates canned data in demo mode, see Demo Mode below), rebuilds the snapshot, persists state to disk, and returns the new snapshot. The server's own scheduled loop runs this same pipeline on an interval, and `POST /api/write` also reaches Jira; this is just the only way to *request* a fetch.
 
 No request body. Response is the full payload described in Payload Shape.
 
@@ -79,7 +79,7 @@ With an optional `reason` (one of the reasons below), the ack dismisses just tha
 
 `reason: "review_requested"` takes a PR ref instead of a Jira key (`{ "type": "ack", "key": "acme/api#12", "reason": "review_requested" }`, `400` if it is not `owner/repo#n`). It records `state.prs[key].dismissedAt` = the PR's `updatedAt`, and the request stays out of Needs Attention until the PR's `updatedAt` moves past that (a push, comment or re-request). Dismissals are pruned to the PRs still requesting review on each clean fetch.
 
-Every action rebuilds `needsAttention` (and `queue`) from the edited snapshot before it is saved and broadcast.
+Every action rebuilds `needsAttention` from the edited snapshot before it is saved and broadcast.
 
 ### Required fields
 
@@ -97,37 +97,33 @@ On success the action responds `{ "ok": true, "jiraStatus": string | null }`, wh
 
 ## POST /api/write
 
-The only endpoint that mutates Jira or GitHub (the other write paths are the opt-in `autoTransitionMerged` and `autoTransitionStarted` ticks, see Config notes below). Off by default: gated by `writeEnabled` in `config.json` (see server/writeback.ts's `checkWriteGate`). Body is JSON, one of:
+The only endpoint that mutates Jira; nothing in devhud writes to GitHub (the other write paths are the opt-in `autoTransitionMerged` and `autoTransitionStarted` ticks, which also only write to Jira; see Config notes below). Off by default: gated by `writeEnabled` in `config.json` (see server/writeback.ts's `checkWriteGate`). Body is JSON, and `transition` is the only type:
 
 ```json
 { "type": "transition", "key": "PROJ-123", "status": "In Review" }
-{ "type": "comment", "key": "PROJ-123", "body": "plain text comment" }
-{ "type": "pr_comment", "repo": "acme/webapp", "number": 482, "body": "plain text comment" }
 ```
 
-- `type: "transition"` — fetches the card's available Jira transitions and posts the one whose destination status (`to.name`) matches `status`, case-insensitively. Errors (400) if no transition to that status is available, listing the available destination status names.
-- `type: "comment"` — posts `body` as a Jira comment, wrapped in a minimal ADF (Atlassian Document Format) doc (a single paragraph, no formatting).
-- `type: "pr_comment"` — posts `body` as a plain-text comment on the given PR via GitHub's issue-comments API.
+It fetches the card's available Jira transitions and posts the one whose destination status (`to.name`) matches `status`, case-insensitively. Errors if no transition to that status is available, listing the available destination status names. Any other `type` (including the `comment` and `pr_comment` types older versions accepted) is a `400`, `{ "error": "unknown write type \"comment\"" }`.
 
 Gate semantics:
 
 - `writeEnabled: false` (the default) outside demo mode: `403`, `{ "error": "write-back disabled; set writeEnabled: true in config.json" }`. Nothing is written, nothing is refreshed.
 - Demo mode: **always** refuses, regardless of `writeEnabled` — there's nothing real to write to. Unlike the case above this is `200`, not `403`: `{ "ok": true, "demo": true, "message": "demo mode: write-back is a no-op (nothing real to write to)" }`. It's a stub success, not an error, because nothing is misconfigured.
-- Unknown `type`, or missing required fields for the given `type`: `400`.
-- A target outside the dashboard's own scope: `403`. `key` must start with the configured `jira.projectKey` (`{ "error": "key \"OTHER-1\" is outside the configured project PROJ" }`), and `repo` must be a member of the configured `github.repos` list, normalized the same way `fetchPrs` normalizes it — a bare `name` entry is read as `<org>/<name>`, an `owner/name` entry is taken as-is (`{ "error": "repo \"o/not-mine\" is not in the configured github.repos list" }`). This is a *scope* check, distinct from the syntax check below: the well-formed key `OTHER-1` passes validation and still fails here. It exists because the MCP surface hands these tools to a model reading third-party Jira/GitHub text, so "well-formed" is not the same question as "a resource this dashboard manages".
-- A malformed `key` (not `ABC-123` shaped) or `repo` (not `owner/name` shaped), or a non-integer PR number: `400`.
-- The underlying Jira/GitHub call failing (bad key, no matching transition, network error): `502`, with the upstream error message.
+- Unknown `type`, a non-string `key` or `status`, or a missing `key` or `status`: `400`.
+- A target outside the dashboard's own scope: `403`. `key` must start with the configured `jira.projectKey` (`{ "error": "key \"OTHER-1\" is outside the configured project PROJ" }`). This is a *scope* check, distinct from the syntax check below: the well-formed key `OTHER-1` passes validation and still fails here. It exists because the MCP surface hands the write tool to a model reading third-party Jira/GitHub text, so "well-formed" is not the same question as "a resource this dashboard manages".
+- A malformed `key` (not `ABC-123` shaped): `400`.
+- The underlying Jira call failing (bad key, no matching transition, network error): `502`, with the upstream error message.
 - The config re-read itself failing (file deleted or unreadable mid-edit): `403`, refusing the write rather than falling back to an in-memory config — see the fail-closed note above.
 
 On a real success (`writeEnabled: true`, not demo, the write succeeded), the server immediately runs the same refresh pipeline `/api/refresh` uses (so the board reflects the change without waiting for the next poll), persists `data/state.json`, and responds `{ "ok": true, ...writeSpecificFields }` — e.g. `{ "ok": true, "transitionedTo": "In Review" }` for a transition.
 
-If the write succeeded but saving local state afterwards failed, the response is still `200`, with `saveBlockedError` set: the Jira/GitHub change already happened, so retrying would post it twice. The board snapshot in memory is current; it is what fails to persist.
+If the write succeeded but saving local state afterwards failed, the response is still `200`, with `saveBlockedError` set: the Jira transition already happened, so retrying would write it again. The board snapshot in memory is current; it is what fails to persist.
 
-The CLI (`devhud transition|comment|pr-comment`) and the MCP write tools (`transition_card`/`comment_card`/`comment_pr`) both go through this same endpoint when a server is running, and through the same `performWrite()` function directly on disk when one isn't — so gate semantics and the post-write refresh can't drift between the three surfaces.
+The CLI (`devhud transition`) and the MCP write tool (`transition_card`) both go through this same endpoint when a server is running, and through the same `performWrite()` function directly on disk when one isn't, so gate semantics and the post-write refresh can't drift between the three surfaces.
 
 ### Config notes
 
-Keys in `config.json` that change what reaches Jira or GitHub, all re-read from disk on every write (fail closed if the read fails):
+Keys in `config.json` that change what is written to Jira, all re-read from disk on every write (fail closed if the read fails):
 
 - `writeEnabled` (default `false`): the master gate described above. Nothing writes while it is `false`.
 - `demo` (default `false`): when `true`, every write is a stub success and nothing is written, regardless of `writeEnabled`.
@@ -158,8 +154,7 @@ The full snapshot returned by `/api/refresh` and (once populated) `/api/data`:
   dataAsOf?: string | null,        // when its data was read; the ack horizon (see type: "ack")
   errors: { jira: string | null, github: string | null },
   groups: { status: string, items: Item[] }[],  // one per Jira status, in jira.statusOrder order (see below)
-  needsAttention: QueueEntry[],     // the ranked Needs Attention list, see below
-  queue: QueueEntry[],              // DEPRECATED (#172): the same array, kept for one release; read needsAttention
+  needsAttention: QueueEntry[],     // the ranked Needs Attention list, see below (its pre-#172 alias `queue` was removed in 0.3.0)
   reviewRequests: ReviewRequest[],  // open PRs in your repos requesting your review (incl. dismissed ones)
   unlinkedPrs: UnlinkedPr[],
   doneCards: DoneCard[],           // lifetime ledger of cards Jira has marked Done, newest first — drives the /done page
@@ -358,7 +353,7 @@ The server binds `127.0.0.1:<port>` (loopback only, not reachable from other hos
 
 ## CLI
 
-`server/cli.ts` exposes `init`/`attention`/`status`/`refresh`/`ack`/`transition`/`comment`/`pr-comment`/`serve`/`open` over this same API surface without a browser. Its core design is dual transport: if `data/server.pid` names a live process and this port, it probes `GET /api/probe` on `127.0.0.1:<port>` with a ~500ms timeout and checks the proof against `data/api-token`; if that succeeds it drives every command through the HTTP endpoints documented above (so a running server's live in-memory state is the one read/mutated); if nothing answers, it operates directly on `data/state.json` via the same `loadState`/`saveState`/`refresh`/`applyAction` modules the server itself uses, so behavior is identical either way — that branch is chosen once per command in `server/ops.ts`, which both the CLI and the MCP server consume, and `ack` semantics in particular come from a single shared `applyAction` function (`server/actions.ts`) that both the HTTP handler and the CLI call, so the two transports can never drift. Which transport was used is always printed to stderr in human-readable mode. `devhud todo` is a deprecated alias of `devhud attention` (it prints a one-line note on stderr), as the `todo_list` MCP tool is of `needs_attention`. See the README's CLI section for usage examples.
+`server/cli.ts` exposes `init`/`attention`/`status`/`refresh`/`ack`/`transition`/`serve`/`open` over this same API surface without a browser. Its core design is dual transport: if `data/server.pid` names a live process and this port, it probes `GET /api/probe` on `127.0.0.1:<port>` with a ~500ms timeout and checks the proof against `data/api-token`; if that succeeds it drives every command through the HTTP endpoints documented above (so a running server's live in-memory state is the one read/mutated); if nothing answers, it operates directly on `data/state.json` via the same `loadState`/`saveState`/`refresh`/`applyAction` modules the server itself uses, so behavior is identical either way. That branch is chosen once per command in `server/ops.ts`, which both the CLI and the MCP server consume, and `ack` semantics in particular come from a single shared `applyAction` function (`server/actions.ts`) that both the HTTP handler and the CLI call, so the two transports can never drift. Which transport was used is always printed to stderr in human-readable mode. The deprecated `devhud todo` command and `todo_list` MCP tool (pre-#172 names of `devhud attention` and `needs_attention`) were removed in 0.3.0. See the README's CLI section for usage examples.
 
 ## Demo mode
 

@@ -74,29 +74,12 @@ export async function ackCard(ctx: Ctx & { key: string; reason?: string }): Prom
 export async function needsAttention(ctx: Ctx): Promise<{ needsAttention: QueueEntry[]; updatedAt: string | null; _note: string } | ErrorShape> {
   const snap = await opSnapshot(ctx);
   if ('error' in snap) return snap;
-  // `queue`: a pre-#172 server still running through an upgrade.
-  return { needsAttention: snap.needsAttention ?? snap.queue ?? [], updatedAt: snap.updatedAt, _note: UNTRUSTED_TEXT_NOTE };
-}
-
-// Deprecated `todo_list` tool (the pre-#172 name, kept for one release):
-// same data in its old `queue` shape.
-export async function todoList(ctx: Ctx): Promise<{ queue: QueueEntry[]; updatedAt: string | null; _note: string } | ErrorShape> {
-  const r = await needsAttention(ctx);
-  if ('error' in r) return r;
-  const { needsAttention: queue, ...rest } = r;
-  return { queue, ...rest };
+  // `?? []`: a pre-#172 server still running through an upgrade sends none.
+  return { needsAttention: snap.needsAttention ?? [], updatedAt: snap.updatedAt, _note: UNTRUSTED_TEXT_NOTE };
 }
 
 export async function transitionCard(ctx: Ctx & { key: string; status: string }): Promise<WriteResult> {
   return await opWrite(ctx, { type: 'transition', key: ctx.key, status: ctx.status, source: 'mcp' });
-}
-
-export async function commentCard(ctx: Ctx & { key: string; body: string }): Promise<WriteResult> {
-  return await opWrite(ctx, { type: 'comment', key: ctx.key, body: ctx.body, source: 'mcp' });
-}
-
-export async function commentPr(ctx: Ctx & { repo: string; number: number; body: string }): Promise<WriteResult> {
-  return await opWrite(ctx, { type: 'pr_comment', repo: ctx.repo, number: ctx.number, body: ctx.body, source: 'mcp' });
 }
 
 export interface CardCommentsShape {

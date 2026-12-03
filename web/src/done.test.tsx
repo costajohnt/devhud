@@ -8,7 +8,7 @@ import type { DashboardData } from './types.js';
 const done = (key: string, doneAt: string | null) =>
   ({ key, summary: `Summary ${key}`, jiraStatus: 'Done', jiraUrl: `https://j/browse/${key}`, pr: null, doneAt });
 const data = (doneCards: DashboardData['doneCards']): DashboardData => ({
-  updatedAt: null, errors: { jira: null, github: null }, needsAttention: [], queue: [], reviewRequests: [], groups: [],
+  updatedAt: null, errors: { jira: null, github: null }, needsAttention: [], reviewRequests: [], groups: [],
   filed: [], unlinkedPrs: [], doneCards, doneTotal: doneCards.length,
   newlyDone: [], recentActivity: [], prLog: [],
 });

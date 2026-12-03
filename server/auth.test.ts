@@ -118,7 +118,7 @@ test('login codes expire after a minute', async () => {
 test('a browser session cannot reach /api/write; only the token can (L1)', async () => {
   const { base, token } = await start();
   const { session } = await (await claim(base, await mintCode(base, token))).json() as { session: string };
-  const post = (headers: Record<string, string>, body = '{"type":"comment","key":"PROJ-1","body":"hi"}') =>
+  const post = (headers: Record<string, string>, body = '{"type":"transition","key":"PROJ-1","status":"Done"}') =>
     fetch(`${base}/api/write`, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body });
   expect((await post({ 'x-devhud-session': session })).status).toBe(401);
   // The same session still reads and acks.
@@ -160,9 +160,9 @@ test('MCP-sourced writes need mcpWriteEnabled; CLI writes need only writeEnabled
   const write = (mcpWriteEnabled: boolean, source?: 'mcp') => {
     const configPath = join(dir, `c-${mcpWriteEnabled}-${source ?? 'cli'}.json`);
     writeFileSync(configPath, JSON.stringify({ ...base, mcpWriteEnabled }));
-    return performWrite({ state: emptyState(), type: 'comment', key: 'PROJ-1', body: 'hi', configPath, source, refreshFn: (async () => emptyState().snapshot) as never });
+    return performWrite({ state: emptyState(), type: 'transition', key: 'PROJ-1', status: 'Done', configPath, source, refreshFn: (async () => emptyState().snapshot) as never });
   };
-  vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(JSON.stringify({ id: 'c1' }), { status: 201, headers: { 'content-type': 'application/json' } }))));
+  vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(JSON.stringify({ transitions: [{ id: '1', to: { name: 'Done' } }] }), { status: 200, headers: { 'content-type': 'application/json' } }))));
   expect(await write(false, 'mcp')).toMatchObject({ status: 403, error: expect.stringMatching(/mcpWriteEnabled/) });
   expect(await write(true, 'mcp')).toMatchObject({ ok: true });
   expect(await write(false)).toMatchObject({ ok: true });

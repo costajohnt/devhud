@@ -174,6 +174,22 @@ test('loadState hydrates a missing snapshot.filed the same way', () => {
   expect(loadState(path).snapshot!.filed).toEqual([]);
 });
 
+// 0.3.0 removed the pre-#172 `queue` alias: nothing writes it, but a state
+// file saved before #172 (only `queue`) still loads into needsAttention.
+test('an old snapshot with only queue loads into needsAttention; queue is never written back', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'jd-'));
+  const path = join(dir, 'state.json');
+  const { needsAttention: _na, ...snap } = emptySnapshot();
+  const entry = { id: 'P-1:ci_failing', kind: 'card', key: 'P-1', reason: 'ci_failing', priority: 2, title: 'CI failing', detail: null, url: 'https://gh/pr/1', summary: '', at: null };
+  writeFileSync(path, JSON.stringify({ cards: {}, snapshot: { ...snap, queue: [entry] } }));
+  const s = loadState(path);
+  expect(s.snapshot!.needsAttention).toEqual([entry]);
+  expect(s.snapshot).not.toHaveProperty('queue');
+  saveState(path, s);
+  expect(readFileSync(path, 'utf8')).not.toContain('"queue"');
+  expect(emptySnapshot()).not.toHaveProperty('queue');
+});
+
 test('emptySnapshot() has the same top-level keys as a real buildSnapshot payload', () => {
   const config: Config = { jira: { projectKey: 'PROJ', accountId: 'me', statuses: { todo: 'To Do', inTest: 'In Test', done: 'Done' } }, github: { username: 'me', org: 'o', token: '', repos: [] }, port: 3010, demo: false, writeEnabled: false };
   const real = buildSnapshot({ cards: [], prs: [], state: emptyState(), config, errors: {} });

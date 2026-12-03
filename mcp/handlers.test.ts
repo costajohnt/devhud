@@ -1,5 +1,5 @@
 import { test, expect, vi } from 'vitest';
-import { boardStatus, BOARD_DONE_CARDS, doRefresh, ackCard, cardComments, transitionCard, commentCard, commentPr } from './handlers.ts';
+import { boardStatus, BOARD_DONE_CARDS, doRefresh, ackCard, cardComments, transitionCard } from './handlers.ts';
 import { loadState, saveState, emptyState, emptySnapshot } from '../server/state.ts';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { writePidFile } from '../server/transport.ts';
@@ -38,7 +38,7 @@ function tempConfigFile(overrides: { demo?: boolean; writeEnabled?: boolean }): 
 function seedSnapshot(statePath: string) {
   const state = emptyState();
   const snapshot: Snapshot = {
-    updatedAt: '2026-07-01T00:00:00Z', errors: { jira: null, github: null }, needsAttention: [], queue: [], reviewRequests: [],
+    updatedAt: '2026-07-01T00:00:00Z', errors: { jira: null, github: null }, needsAttention: [], reviewRequests: [],
     groups: [{
       status: 'In Progress',
       items: [{
@@ -184,20 +184,6 @@ test('transitionCard against demo config returns the stub-success refusal, not a
   const configPath = tempConfigFile({ demo: true });
   const result = await transitionCard({ config, statePath, viaServer: false, configPath, key: 'P-1', status: 'Done' });
   expect(result).toEqual({ ok: true, demo: true, message: 'demo mode: write-back is a no-op (nothing real to write to)' });
-});
-
-test('commentCard against demo config returns the stub-success refusal', async () => {
-  const statePath = tempStatePath();
-  const configPath = tempConfigFile({ demo: true });
-  const result = await commentCard({ config, statePath, viaServer: false, configPath, key: 'P-1', body: 'looks good' });
-  expect(result).toHaveProperty('demo', true);
-});
-
-test('commentPr against demo config returns the stub-success refusal', async () => {
-  const statePath = tempStatePath();
-  const configPath = tempConfigFile({ demo: true });
-  const result = await commentPr({ config, statePath, viaServer: false, configPath, repo: 'acme/webapp', number: 482, body: 'nice work' });
-  expect(result).toHaveProperty('demo', true);
 });
 
 test('transitionCard refuses a direct-mode write when a server.pid exists for a live process (split-brain guard)', async () => {
