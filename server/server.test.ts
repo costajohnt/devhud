@@ -30,7 +30,7 @@ function boardItem(overrides: Partial<Item> = {}): Item {
 
 function makeSnapshot(overrides: Partial<Snapshot> = {}): Snapshot {
   return {
-    updatedAt: 'x', errors: { jira: null, github: null }, needsAttention: [], queue: [], reviewRequests: [],
+    updatedAt: 'x', errors: { jira: null, github: null }, needsAttention: [], reviewRequests: [],
     groups: [], filed: [], unlinkedPrs: [],
     doneCards: [], doneTotal: 0, newlyDone: [], recentActivity: [],
     prLog: [],

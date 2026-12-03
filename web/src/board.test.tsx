@@ -23,7 +23,7 @@ const item = (overrides: Partial<Item> = {}): Item => ({
 
 // Groups in the order given, as the server sends them.
 const data = (groups: Record<string, Item[]> = {}): DashboardData => ({
-  updatedAt: '2026-08-01T00:00:00Z', errors: { jira: null, github: null }, needsAttention: [], queue: [], reviewRequests: [],
+  updatedAt: '2026-08-01T00:00:00Z', errors: { jira: null, github: null }, needsAttention: [], reviewRequests: [],
   groups: Object.entries(groups).map(([status, items]) => ({ status, items })),
   filed: [], unlinkedPrs: [], doneCards: [], doneTotal: 3, newlyDone: [], recentActivity: [], prLog: [],
 });

@@ -24,7 +24,6 @@ const HELP = `devhud — Jira/GitHub board CLI
 Usage:
   devhud init [--force] [--from-env]   Setup: writes config.json (--from-env: answers from DEVHUD_INIT_* vars)
   devhud attention [--json]            Show Needs Attention: what needs you, ranked
-                                       (devhud todo is a deprecated alias)
   devhud status [--json]               Show the board snapshot
   devhud refresh [--json]              Refresh from Jira/GitHub (or demo data), then show it
   devhud ack <KEY> [reason] [--json]   Acknowledge a card's attention flags, or one Needs Attention entry
@@ -66,8 +65,9 @@ export function formatStatus(payload: Snapshot): string {
   return lines.join('\n');
 }
 
-// A pre-#172 server (still running through an upgrade) sends only `queue`.
-export const needsAttentionOf = (payload: Snapshot) => payload.needsAttention ?? payload.queue ?? [];
+// A pre-#172 server (still running through an upgrade) sends no
+// needsAttention; show an empty list rather than crash.
+export const needsAttentionOf = (payload: Snapshot) => payload.needsAttention ?? [];
 
 export function formatQueue(payload: Snapshot): string {
   if (!payload.updatedAt) return 'No data yet — run `devhud refresh` to fetch a snapshot.';
@@ -220,13 +220,11 @@ export async function run(argv: string[], { config, statePath, configPath, probe
     return { code: 0, out, err };
   }
 
-  if (cmd === 'attention' || cmd === 'todo') {
-    // `todo` is the pre-#172 name, kept for one release.
-    const note = cmd === 'todo' ? [err, 'devhud todo is deprecated; use devhud attention'].join('\n') : err;
+  if (cmd === 'attention') {
     const result = await opSnapshot(ctx);
-    if ('error' in result) return { code: 1, out: '', err: [note, result.error].join('\n') };
+    if ('error' in result) return { code: 1, out: '', err: [err, result.error].join('\n') };
     const out = values.json ? JSON.stringify(needsAttentionOf(result)) : formatQueue(result);
-    return { code: 0, out, err: note };
+    return { code: 0, out, err };
   }
 
   if (cmd === 'ack') {

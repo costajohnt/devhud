@@ -35,7 +35,7 @@ Charts and the Recent Activity feed round out the board with PR lifecycle trends
 
   Your own open PRs with no Jira card get the same PR entries (CI, requested changes, comments, ready to merge), keyed by `owner/repo#n`.
 
-  Within a rank, whatever has waited longest is first. **Open** takes you to the PR or card; clicking the entry opens the card and scrolls to it in its status group, where it is marked with a red dot. **Done** dismisses that one entry and leaves the card's others; it comes back only when a newer event of the same kind arrives (another failing push, a new review, a newer comment, another status change), not while the same one is still true. Entries also clear on their own when the underlying thing does (CI goes green, you reply on the Jira card, the PR merges, you submit the review). A dismissed review request comes back if the PR changes again. The tab title shows the count, and the 🔕 bell turns on a desktop notification for each new entry. `devhud attention` and the `needs_attention` MCP tool read the same list. `devhud todo`, the `todo_list` tool and the payload's `queue` key are deprecated aliases kept for one release.
+  Within a rank, whatever has waited longest is first. **Open** takes you to the PR or card; clicking the entry opens the card and scrolls to it in its status group, where it is marked with a red dot. **Done** dismisses that one entry and leaves the card's others; it comes back only when a newer event of the same kind arrives (another failing push, a new review, a newer comment, another status change), not while the same one is still true. Entries also clear on their own when the underlying thing does (CI goes green, you reply on the Jira card, the PR merges, you submit the review). A dismissed review request comes back if the PR changes again. The tab title shows the count, and the 🔕 bell turns on a desktop notification for each new entry. `devhud attention` and the `needs_attention` MCP tool read the same list.
 - **Live updates**: the server refreshes Jira/GitHub on its own schedule (`refreshIntervalSeconds` in `config.json`, default 120) and pushes every new snapshot to open tabs over Server-Sent Events (`GET /api/events`) — leave it on a screen and it stays current, no clicking refresh, and N open tabs still cost one API sweep. Acks in one tab appear in every other tab immediately.
 - **Status groups**: one group per Jira status, ordered by `jira.statusOrder` (default New, To Do, Assigned, In Progress, Code Review, In Review, In Test, Blocked, Need Info). Statuses not in the list follow it alphabetically. Each card shows its key, title, fix version and a compact PR badge (draft/open/merged, CI, review), with its latest event on a quiet line underneath ("Kevin approved, 2h ago"; the card's detail panel lists the last five). That line is context only and never adds to Needs Attention. Grouping is the card's Jira status and nothing else; a card with a Needs Attention entry stays in its group, tinted and marked with a red dot.
 - **Pills**: a card wears a pill for red CI, new comments, or (quietly, no entry) missing QA instructions or fix version. Pills never move a card.
@@ -234,7 +234,7 @@ Or add it directly to `.mcp.json`:
 
 Tools exposed:
 
-- `needs_attention`: the ranked Needs Attention list, the main tool. Each entry has a url to act on and a `reason`; dismiss one with `ack_card` and that reason. `todo_list` is a deprecated alias (same list, under `queue`).
+- `needs_attention`: the ranked Needs Attention list, the main tool. Each entry has a url to act on and a `reason`; dismiss one with `ack_card` and that reason.
 - `board_status`: the full current board snapshot (same payload as `GET /api/data`).
 - `refresh`: fetch fresh Jira/GitHub data and return a summary (per-status card counts, errors, newly Done cards).
 - `ack_card`: acknowledge a card's attention flags, or with `reason` dismiss one Needs Attention entry (PR-only entries take the PR ref, `owner/repo#n`).
@@ -319,6 +319,21 @@ rewrites `state.json` and would clobber the edit.
 
 Each is idempotent and takes its own backup, so running one you didn't need is
 harmless.
+
+### Upgrading to 0.3.0
+
+0.3.0 removes the aliases 0.2.0 (#172) kept for one release when TODO became
+Needs Attention:
+
+- `devhud todo` is gone; use `devhud attention`.
+- The `todo_list` MCP tool is gone; use `needs_attention`.
+- The `queue` key is gone from the snapshot, `GET /api/data`, `devhud status --json`
+  and the MCP JSON; read `needsAttention`. A `state.json` saved before #172 (with
+  only `queue`) still loads.
+
+It also drops the comment write-back (#187): the `devhud comment` and
+`devhud pr-comment` commands and the `comment_card` and `comment_pr` MCP tools.
+Restart MCP clients after upgrading so they stop offering the old tools.
 
 ## Local State
 

@@ -62,16 +62,16 @@ test('review requests become rank 3 PR-kind entries; dismissed ones are skipped'
 test('ack with a PR ref dismisses the request until the PR changes again', () => {
   const state = emptyState();
   state.snapshot = buildSnapshot({ cards: [], prs: [], state, config, errors: {}, reviewRequests: [rr()] });
-  expect(state.snapshot.queue).toHaveLength(1);
+  expect(state.snapshot.needsAttention).toHaveLength(1);
 
   expect(applyAction({ state, config, type: 'ack', key: 'o/a#9', reason: 'review_requested' })).toEqual({ ok: true, jiraStatus: null });
-  expect(state.snapshot.queue).toEqual([]);
+  expect(state.snapshot.needsAttention).toEqual([]);
   expect(state.prs).toEqual({ 'o/a#9': { dismissedAt: '2026-07-03T00:00:00Z' } });
 
   // Same PR, unchanged: stays dismissed across a refresh.
-  expect(buildSnapshot({ cards: [], prs: [], state, config, errors: {}, reviewRequests: [rr()] }).queue).toEqual([]);
+  expect(buildSnapshot({ cards: [], prs: [], state, config, errors: {}, reviewRequests: [rr()] }).needsAttention).toEqual([]);
   // A new push or comment bumps updatedAt: back on the queue.
-  expect(buildSnapshot({ cards: [], prs: [], state, config, errors: {}, reviewRequests: [rr({ updatedAt: '2026-07-04T00:00:00Z' })] }).queue).toHaveLength(1);
+  expect(buildSnapshot({ cards: [], prs: [], state, config, errors: {}, reviewRequests: [rr({ updatedAt: '2026-07-04T00:00:00Z' })] }).needsAttention).toHaveLength(1);
 });
 
 test('a review_requested ack needs a PR ref', () => {

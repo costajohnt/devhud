@@ -48,7 +48,6 @@ try {
   }));
   assert.match(sh(bin('devhud'), ['refresh'], env), /In Progress \(\d+\):/);
   assert.match(sh(bin('devhud'), ['attention'], env), /Needs Attention \(\d+\)/);
-  assert.match(sh(bin('devhud'), ['todo'], env), /Needs Attention \(\d+\)/); // deprecated alias (#172)
 
   // The server: serves the built SPA and the API from the installed package.
   const server = spawn(bin('devhud'), ['serve'], { env: { ...process.env, ...env }, stdio: 'ignore' });
@@ -63,8 +62,9 @@ try {
     // The API needs the token the server wrote next to its state file.
     assert.equal((await fetch(`http://127.0.0.1:${port}/api/data`)).status, 401, 'api/data refuses a request without the token');
     const token = readFileSync(join(home, 'data', 'api-token'), 'utf8').trim();
-    const data = await (await fetch(`http://127.0.0.1:${port}/api/data`, { headers: { 'x-devhud-token': token } })).json() as { queue?: unknown[] };
-    assert.ok(Array.isArray(data.queue), 'api/data has a queue');
+    const data = await (await fetch(`http://127.0.0.1:${port}/api/data`, { headers: { 'x-devhud-token': token } })).json() as { needsAttention?: unknown[]; queue?: unknown };
+    assert.ok(Array.isArray(data.needsAttention), 'api/data has needsAttention');
+    assert.ok(!('queue' in data), 'api/data no longer sends the pre-#172 queue alias');
     // `devhud open`'s flow: a one-time login code (minted with the token)
     // becomes a header session for the page.
     const { code } = await (await fetch(`http://127.0.0.1:${port}/api/login-code`, { method: 'POST', headers: { 'x-devhud-token': token } })).json() as { code: string };
@@ -96,7 +96,7 @@ try {
     mcp.kill();
   }
 
-  console.log(`pack-check ok: ${tarball} installs; devhud --help/init hint/refresh/attention/todo/serve and devhud-mcp all run`);
+  console.log(`pack-check ok: ${tarball} installs; devhud --help/init hint/refresh/attention/serve and devhud-mcp all run`);
 } finally {
   rmSync(tmp, { recursive: true, force: true });
 }

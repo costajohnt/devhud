@@ -443,10 +443,9 @@ export interface Snapshot {
   groups: StatusGroup[];
   // Ranked Needs Attention list derived from groups (server/queue.ts).
   // Absent in older snapshots; migrateSnapshot backfills [].
+  // Older snapshots named it `queue` (pre-#172), which migrateSnapshot
+  // reads; 0.3.0 stopped writing that alias.
   needsAttention: QueueEntry[];
-  // Deprecated duplicate of needsAttention (its pre-#172 name), kept for
-  // one release so existing API consumers keep working.
-  queue: QueueEntry[];
   // Open PRs requesting this user's review. Absent in older snapshots;
   // migrateSnapshot backfills [].
   reviewRequests: ReviewRequest[];

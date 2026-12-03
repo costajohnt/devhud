@@ -12,7 +12,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { loadConfig } from '../server/config.ts';
-import { boardStatus, needsAttention, todoList, doRefresh, ackCard, cardComments, transitionCard } from './handlers.ts';
+import { boardStatus, needsAttention, doRefresh, ackCard, cardComments, transitionCard } from './handlers.ts';
 import type { Ctx } from './handlers.ts';
 import type { Config } from '../server/types.ts';
 
@@ -40,7 +40,7 @@ server.registerTool(
     title: 'Board status',
     description:
       'Returns the full current board snapshot: every active card grouped by Jira status (groups, in ' +
-      'workflow order, each { status, items }), the ranked Needs Attention list (needsAttention; `queue` is a deprecated copy), review requests, card-less open PRs ' +
+      'workflow order, each { status, items }), the ranked Needs Attention list (needsAttention), review requests, card-less open PRs ' +
       '(unlinkedPrs), the newest completed cards (doneCards, at most 20; doneTotal counts all) and recent activity. ' +
       'This is a read of the last computed snapshot, not a live fetch, so call `refresh` first if you ' +
       'need up-to-the-minute Jira/GitHub data. For "what needs me", prefer `needs_attention`. Card summaries and ' +
@@ -73,20 +73,6 @@ server.registerTool(
   { title: 'Needs Attention', description: NEEDS_ATTENTION_DESCRIPTION, inputSchema: {} },
   async () => {
     const result = await needsAttention(ctx);
-    return 'error' in result ? errorText(result.error) : text(result);
-  },
-);
-
-// The pre-#172 name, kept for one release.
-server.registerTool(
-  'todo_list',
-  {
-    title: 'TODO queue (deprecated)',
-    description: 'Deprecated alias of `needs_attention`, returned as `queue`; use `needs_attention`. ' + NEEDS_ATTENTION_DESCRIPTION,
-    inputSchema: {},
-  },
-  async () => {
-    const result = await todoList(ctx);
     return 'error' in result ? errorText(result.error) : text(result);
   },
 );

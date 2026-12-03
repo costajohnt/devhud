@@ -1,7 +1,7 @@
 import { readFileSync, writeFileSync, renameSync, mkdirSync, chmodSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { statusGroups } from './classify.ts';
-import type { Ack, State, CelebratedEntry, Snapshot, Item } from './types.ts';
+import type { Ack, State, CelebratedEntry, Snapshot, Item, QueueEntry } from './types.ts';
 
 export function emptyState(): State {
   // Null-prototype cards dict: defense in depth against prototype pollution
@@ -107,7 +107,7 @@ function migratePrLog(state: LegacyState): State {
 // Pre-filed snapshots omit `filed`. The web client reads these
 // unconditionally, so a missing key would crash the board on first load of
 // an old state.json.
-type LegacySnapshot = Snapshot & { buckets?: unknown; todo?: unknown; blocked?: unknown };
+type LegacySnapshot = Snapshot & { buckets?: unknown; todo?: unknown; blocked?: unknown; queue?: unknown };
 function migrateSnapshot(state: State): State {
   const snap = state.snapshot as LegacySnapshot | null;
   if (snap && !Array.isArray(snap.groups)) {
@@ -116,14 +116,16 @@ function migrateSnapshot(state: State): State {
     for (const i of items) { const legacy = i as { bucket?: unknown; pinned?: unknown; pinnedAt?: unknown }; delete legacy.bucket; delete legacy.pinned; delete legacy.pinnedAt; }
     snap.groups = statusGroups(items);
   }
-  if (snap) { delete snap.buckets; delete snap.todo; delete snap.blocked; }
+  const legacyQueue = snap?.queue;
+  if (snap) { delete snap.buckets; delete snap.todo; delete snap.blocked; delete snap.queue; }
   if (state.snapshot && !Array.isArray(state.snapshot.filed)) {
     state.snapshot.filed = [];
   }
   // The next refresh (or ops.ts rebuildQueue) rebuilds it; empty until then
-  // is the honest value. `queue` is the pre-#172 name.
+  // is the honest value. `queue` is the pre-#172 name, read but no longer
+  // written (0.3.0).
   if (state.snapshot && !Array.isArray(state.snapshot.needsAttention)) {
-    state.snapshot.needsAttention = state.snapshot.queue = Array.isArray(state.snapshot.queue) ? state.snapshot.queue : [];
+    state.snapshot.needsAttention = Array.isArray(legacyQueue) ? legacyQueue as QueueEntry[] : [];
   }
   if (state.snapshot && !Array.isArray(state.snapshot.reviewRequests)) {
     state.snapshot.reviewRequests = [];
@@ -228,7 +230,7 @@ export function saveState(path: string, state: State): void {
 export function emptySnapshot(): Snapshot {
   return {
     updatedAt: null, dataAsOf: null, errors: { jira: null, github: null },
-    groups: [], needsAttention: [], queue: [], reviewRequests: [], unlinkedPrs: [],
+    groups: [], needsAttention: [], reviewRequests: [], unlinkedPrs: [],
     doneCards: [], doneTotal: 0, newlyDone: [], recentActivity: [],
     prLog: [], filed: [],
   };

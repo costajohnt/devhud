@@ -45,7 +45,7 @@ function boardItem(overrides: Partial<Item> = {}): Item {
 
 function makeSnapshot(overrides: Partial<Snapshot> = {}): Snapshot {
   return {
-    updatedAt: 'x', errors: { jira: null, github: null }, needsAttention: [], queue: [], reviewRequests: [],
+    updatedAt: 'x', errors: { jira: null, github: null }, needsAttention: [], reviewRequests: [],
     groups: [], filed: [], unlinkedPrs: [],
     doneCards: [], doneTotal: 0, newlyDone: [], recentActivity: [],
     prLog: [],
@@ -376,25 +376,26 @@ test('qualifyRepo prefixes bare names with the org and leaves qualified ones alo
 // Review finding: a state file from before the list existed migrates to
 // [], and direct mode used to print "Nothing needs you" until the next
 // refresh. opSnapshot rebuilds it from the groups.
-test('attention in direct mode rebuilds Needs Attention from a pre-list snapshot; todo is a deprecated alias', async () => {
+test('attention in direct mode rebuilds Needs Attention from a pre-list snapshot; todo is now an unknown command', async () => {
   const statePath = tempStatePath();
   const state = emptyState();
   const pr = { repo: 'o/r', number: 4, url: 'https://gh/pr/4', branch: 'b', state: 'open' as const, ciStatus: 'failing' as const, reviewState: 'none' as const };
   state.snapshot = makeSnapshot({
     groups: [{ status: 'In Progress', items: [boardItem({ pr })] }],
   });
-  state.snapshot.needsAttention = state.snapshot.queue = [];
+  state.snapshot.needsAttention = [];
   saveState(statePath, state);
-  const { code, out, err } = await run(['attention'], { config, statePath, viaServer: false });
+  const { code, out } = await run(['attention'], { config, statePath, viaServer: false });
   expect(code).toBe(0);
   expect(out).toContain('Needs Attention (1):');
   expect(out).toContain('P2  P-1  CI failing on o/r#4');
   expect(out).toContain('devhud ack P-1 ci_failing');
-  expect(err).not.toContain('deprecated');
+  // The pre-#172 `todo` alias was removed in 0.3.0.
   const old = await run(['todo', '--json'], { config, statePath, viaServer: false });
-  expect(old.code).toBe(0);
-  expect(old.err).toContain('devhud todo is deprecated; use devhud attention');
-  expect((JSON.parse(old.out) as { id: string }[]).map(e => e.id)).toEqual(['P-1:ci_failing']);
+  expect(old.code).toBe(1);
+  expect(old.out).toBe('');
+  expect(old.err).toContain('Unknown command: todo');
+  expect(old.err).not.toContain('devhud todo');
 });
 
 test('wantsHelp: flag-position help only, never inside free text', () => {

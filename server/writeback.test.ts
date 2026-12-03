@@ -961,7 +961,7 @@ test('auto transition outcomes reach the board: blocked and multi-PR while unmov
   const mergedAt = new Date(Date.now() - 86_400_000).toISOString();
   const prs = [{ ...PR1, createdAt: mergedAt, updatedAt: mergedAt, mergedAt }];
   const snap = (state: State, status: string) => buildSnapshot({ cards: [lastCard({ status, description: 'QA instructions: x', fixVersions: ['1.2'] })], prs, state, config: cfg, errors: {} });
-  const queue = (state: State, status: string) => (state.snapshot = snap(state, status)).queue.filter(e => e.key === 'PROJ-1').map(e => [e.reason, e.title, e.detail]);
+  const queue = (state: State, status: string) => (state.snapshot = snap(state, status)).needsAttention.filter(e => e.key === 'PROJ-1').map(e => [e.reason, e.title, e.detail]);
 
   const state = emptyState();
   state.autoTransitioned = { 'PROJ-1@o/r#1': { at: 'T', ok: false, error: 'could not set QA instructions: Jira 500', retryKey: 'k' } };
@@ -977,7 +977,7 @@ test('auto transition outcomes reach the board: blocked and multi-PR while unmov
   // Dismissed with an ack; stays dismissed on the next refresh.
   const { applyAction } = await import('./actions.ts');
   expect(applyAction({ state, config: cfg, type: 'ack', key: 'PROJ-1', reason: 'auto_transitioned' })).toMatchObject({ ok: true });
-  expect(state.snapshot!.queue.filter(e => e.key === 'PROJ-1')).toEqual([]);
+  expect(state.snapshot!.needsAttention.filter(e => e.key === 'PROJ-1')).toEqual([]);
   expect(queue(state, 'In Test')).toEqual([]);
   // Gone once the card leaves In Test.
   state.cards['PROJ-1']!.acks = null;
@@ -1100,7 +1100,7 @@ test('review item 6: no auto-transition items with the flag off, and none for pr
     const state = emptyState();
     state.autoTransitioned = { 'PROJ-1@o/r#1': rec };
     return buildSnapshot({ cards: [lastCard({ status, description: 'QA instructions: x', fixVersions: ['1.2'] })], prs, state, config: { ...config, github: { ...baseAutoConfig.github, repos: ['o/r'] } }, errors: {} })
-      .queue.map(e => e.reason);
+      .needsAttention.map(e => e.reason);
   };
   const off = { ...rulesConfig(), autoTransitionMerged: false };
   expect(reasons(off, 'In Progress', { at: 'T', ok: false, error: 'x', retryKey: 'k' })).not.toContain('auto_transition_blocked');
