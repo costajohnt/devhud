@@ -3,7 +3,7 @@ import { linkPrsToCards, unlinked } from './link.ts';
 import { buildQueue } from './queue.ts';
 import { hideAckedEntries, pruneEntryAcks } from './entry-acks.ts';
 import { JIRA_ONLY_REASONS, PR_ACK_REASONS, REASONS, isReason } from './reasons.ts';
-import { CARD_STATE_RETENTION_DAYS, autoStartId, autoTransitionId, prAttention, applyAcks, classifyCard, markReachedTest, isTodo, isDone, isCanceled, isBlocked, isPreTest, isIgnoredAuthor, isBotLogin, sameStatus, withinRetention, githubNewComment, jiraNewComment, startAttention, statusAttention, statusGroups, type ClassifyResult } from './classify.ts';
+import { CARD_STATE_RETENTION_DAYS, autoStartId, autoTransitionId, prAttention, applyAcks, classifyCard, markReachedTest, isTodo, isDone, isCanceled, isBlocked, isPreTest, isIgnoredAuthor, isBotLogin, sameStatus, withinDays, githubNewComment, jiraNewComment, startAttention, statusAttention, statusGroups, type ClassifyResult } from './classify.ts';
 import { fetchJiraCards, fetchFiledCards, fetchStatusChanges, doneWatermark } from './jira.ts';
 import { fetchPrs, fetchReviewRequests, enrichPr, isThrottleMessage, resetGithubStats, formatGithubStats } from './github.ts';
 import type { Card, CardState, Pr, PrComment, PrRef, JiraComment, State, Config, Snapshot, Item, ActivityEntry, PrLogEntry, NewComment, FiledCard, FiledMeta, ReviewRequest, DoneCard, QueueEntry, AutoTransitionRecord, TrailEvent } from './types.ts';
@@ -718,7 +718,7 @@ export async function detectStatusChanges(config: Config, state: State, cards: C
     // A newest move that doesn't land on the current status (a renamed
     // status, a changelog not yet written) has no known actor: no raise.
     // A move older than the retention window is history, not news (#218).
-    if (!last || !withinRetention(last.at, new Date(nowMs).toISOString()) || !last.authorId || !sameStatus(last.to, card.status) || last.authorId === accountId || last.automation || isIgnoredAuthor(last.author, config.ignoreAuthors ?? []) || byDevhud) {
+    if (!last || !withinDays(last.at, new Date(nowMs).toISOString(), CARD_STATE_RETENTION_DAYS) || !last.authorId || !sameStatus(last.to, card.status) || last.authorId === accountId || last.automation || isIgnoredAuthor(last.author, config.ignoreAuthors ?? []) || byDevhud) {
       cs.statusEvent = null;
       return;
     }

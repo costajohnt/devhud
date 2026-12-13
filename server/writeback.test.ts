@@ -1,6 +1,6 @@
 import { test, expect, vi, afterEach } from 'vitest';
 import { buildAdfDoc, findTransition, checkWriteGate, performWrite, transitionCard, autoTransitionMergedCards, autoTransitionStartedCards, autoTransitionCards, getIssueStatus, type LiveStatus, updateIssue, appendToAdf, fixVersionFor, qaBlock, planReadiness, QA_BLOCK_MAX, DESCRIPTION_MAX } from './writeback.ts';
-import { CARD_STATE_RETENTION_DAYS, classifyCard, failureKind, hasQaInstructions } from './classify.ts';
+import { AUTO_START_BRANCH_DAYS, AUTO_TRANSITIONED_FYI_DAYS, classifyCard, failureKind, hasQaInstructions } from './classify.ts';
 import { adfToText } from './jira.ts';
 import { emptyState, emptySnapshot } from './state.ts';
 import { mkdtempSync, writeFileSync } from 'node:fs';
@@ -972,7 +972,7 @@ test('auto transition outcomes reach the board: blocked and multi-PR while unmov
   state.autoTransitioned = { 'PROJ-1@o/r#1': { at: 'T', ok: false, skipped: true, error: 'status changed' } };
   expect(queue(state, 'In Progress').map(e => e[0])).toEqual(['merged_not_in_test']);
 
-  state.autoTransitioned = { 'PROJ-1@o/r#1': { at: 'T', ok: true, from: 'Code Review', to: 'In Test', pr: 'o/r#1', wrote: ['fix version 1.2'] } };
+  state.autoTransitioned = { 'PROJ-1@o/r#1': { at: mergedAt, ok: true, from: 'Code Review', to: 'In Test', pr: 'o/r#1', wrote: ['fix version 1.2'] } };
   expect(queue(state, 'In Test')).toEqual([['auto_transitioned', 'Moved PROJ-1 to In Test after o/r#1 merged', 'Also set: fix version 1.2']]);
   // Dismissed with an ack; stays dismissed on the next refresh.
   const { applyAction } = await import('./actions.ts');
@@ -1105,9 +1105,12 @@ test('review item 6: no auto-transition items with the flag off, and none for pr
   const off = { ...rulesConfig(), autoTransitionMerged: false };
   expect(reasons(off, 'In Progress', { at: 'T', ok: false, error: 'x', retryKey: 'k' })).not.toContain('auto_transition_blocked');
   expect(reasons(off, 'In Progress', { at: 'T', ok: false, multiPr: true, error: 'x', retryKey: 'k' })).not.toContain('merged_multi_pr');
-  expect(reasons(off, 'In Test', { at: 'T', ok: true, from: 'In Progress', to: 'In Test', pr: 'o/r#1' })).not.toContain('auto_transitioned');
-  expect(reasons(rulesConfig(), 'In Test', { at: 'T', ok: true })).not.toContain('auto_transitioned');
-  expect(reasons(rulesConfig(), 'In Test', { at: 'T', ok: true, from: 'In Progress', to: 'In Test', pr: 'o/r#1' })).toContain('auto_transitioned');
+  expect(reasons(off, 'In Test', { at: mergedAt, ok: true, from: 'In Progress', to: 'In Test', pr: 'o/r#1' })).not.toContain('auto_transitioned');
+  expect(reasons(rulesConfig(), 'In Test', { at: mergedAt, ok: true })).not.toContain('auto_transitioned');
+  expect(reasons(rulesConfig(), 'In Test', { at: mergedAt, ok: true, from: 'In Progress', to: 'In Test', pr: 'o/r#1' })).toContain('auto_transitioned');
+  // Past AUTO_TRANSITIONED_FYI_DAYS the move is no longer news.
+  const old = new Date(Date.now() - (AUTO_TRANSITIONED_FYI_DAYS + 1) * 86_400_000).toISOString();
+  expect(reasons(rulesConfig(), 'In Test', { at: old, ok: true, from: 'In Progress', to: 'In Test', pr: 'o/r#1' })).not.toContain('auto_transitioned');
 });
 
 test('review item 7: an empty-rendering qaTemplate is named in the error', () => {
@@ -1439,16 +1442,16 @@ test('auto-start review: a card whose linked PR is merged or closed is never sta
   } finally { restore(); }
 });
 
-test('auto-start review: a branch whose head commit is older than the card-state window, or undated, is not a start', async () => {
+test('auto-start review: a branch whose head commit is older than AUTO_START_BRANCH_DAYS, or undated, is not a start', async () => {
   const restore = silence();
   try {
     const day = 86_400_000;
     const at = (days: number) => new Date(Date.parse(NOW) - days * day).toISOString();
     const state = startState([{ key: 'PROJ-1' }, { key: 'PROJ-2' }, { key: 'PROJ-3' }]);
     const fetchBranchesFn = vi.fn().mockResolvedValue({ errors: [], branches: [
-      { repo: 'o/r', name: 'PROJ-1-old', committedAt: at(CARD_STATE_RETENTION_DAYS + 1) },
+      { repo: 'o/r', name: 'PROJ-1-old', committedAt: at(AUTO_START_BRANCH_DAYS + 1) },
       { repo: 'o/r', name: 'PROJ-2-undated', committedAt: null },
-      { repo: 'o/r', name: 'PROJ-3-recent', committedAt: at(CARD_STATE_RETENTION_DAYS - 1) },
+      { repo: 'o/r', name: 'PROJ-3-recent', committedAt: at(AUTO_START_BRANCH_DAYS - 1) },
     ] });
     const transitionCardFn = vi.fn().mockResolvedValue({});
     await startRun(state, { transitionCardFn, fetchBranchesFn });

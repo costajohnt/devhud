@@ -1,5 +1,14 @@
 import { test, expect } from 'vitest';
-import { classifyCard, isTodo, isDone, isCanceled, isBlocked, isInReview, sameStatus, primaryStatus, isPreTest, statusGroups, DEFAULT_STATUS_ORDER, NO_STATUS } from './classify.ts';
+import { classifyCard, isTodo, isDone, isCanceled, isBlocked, isInReview, sameStatus, primaryStatus, isPreTest, statusGroups, withinDays, DEFAULT_STATUS_ORDER, NO_STATUS } from './classify.ts';
+
+test('withinDays: true only for a parseable time less than `days` before now', () => {
+  const now = '2026-01-15T00:00:00.000Z';
+  expect(withinDays('2026-01-10T00:00:00Z', now, 7)).toBe(true);
+  expect(withinDays('2026-01-08T00:00:00Z', now, 7)).toBe(false);
+  expect(withinDays('2026-01-08T00:00:00Z', now, 14)).toBe(true);
+  expect(withinDays(null, now, 7)).toBe(false);
+  expect(withinDays('garbage', now, 7)).toBe(false);
+});
 import type { Ack, Card, Pr, CardState, JiraStatuses, Item } from './types.ts';
 
 const statuses: JiraStatuses = { todo: 'To Do', inTest: 'In Test', done: 'Done', canceled: 'Canceled' };
