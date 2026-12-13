@@ -79,8 +79,8 @@ function fakeGithub() {
 
 const LINKED = REPOS.length * LINKED_PER_REPO;
 // One PR search per repo plus three review searches per identity
-// (requested, reviewed-by, involves: #179).
-const SEARCHES = REPOS.length + 3;
+// (requested, reviewed-by, involves: #179) and its team lookup (#213).
+const SEARCHES = REPOS.length + 4;
 // PRs whose comments/reviews are fetched: linked plus open card-less.
 const ENRICHED = REPOS.length * (LINKED_PER_REPO + OPEN_UNLINKED_PER_REPO);
 

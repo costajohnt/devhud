@@ -22,7 +22,8 @@ const rr = (o: Partial<ReviewRequest> = {}): ReviewRequest => ({
 test('fetchReviewRequests sends one search per identity covering all its repos, and maps nodes', async () => {
   const queries: string[] = [];
   vi.stubGlobal('fetch', vi.fn((_url: string, init?: { body?: string }) => {
-    queries.push(JSON.parse(init!.body!).variables.q);
+    const { q } = JSON.parse(init!.body!).variables;
+    if (q) queries.push(q);
     return Promise.resolve({ ok: true, status: 200, headers: { get: () => null }, json: () => Promise.resolve({ data: { search: { nodes: [
       { number: 9, url: 'https://gh/o/a/9', title: 'Add retries', updatedAt: '2026-07-03T00:00:00Z', author: { login: 'sam' },
         repository: { nameWithOwner: 'o/a' }, timelineItems: { nodes: [{ createdAt: '2026-07-02T00:00:00Z', requestedReviewer: { __typename: 'User', login: 'someone-else' } }] } },
@@ -103,7 +104,8 @@ test('two tokens for the same username each get their own search', async () => {
     'Bearer orgA is:pr is:open draft:false review-requested:me repo:o/a sort:updated-desc',
     'Bearer orgB is:pr is:open draft:false review-requested:me repo:x/b sort:updated-desc',
   ]);
-  expect(seen).toHaveLength(6);
+  // Three searches plus one team lookup per token.
+  expect(seen).toHaveLength(8);
 });
 
 // Review finding: last: 1 took the newest request to anyone, so adding a
@@ -196,6 +198,41 @@ test('fetchReviewRequests adds involved PRs once, a request winning over a follo
     [2, 'review_new_commits', 'sam', T(7)],
     [4, 'review_reply', 'ann', T(9)],
   ]);
+});
+
+test('involvementFor: an @org/team mention of one of the user\'s teams counts like a direct mention (#213)', () => {
+  const convo = (...cs: ReturnType<typeof c>[]) => ({ comments: { nodes: cs }, reviews: { nodes: [] } });
+  expect(involvementFor(pr(convo(c('sam', 6, 'cc @acme/Platform please'))), 'me', [], ['acme/platform'])).toEqual({ reason: 'review_reply', at: T(6), actor: 'sam' });
+  // Another team, a longer slug, or no teams known: nothing.
+  expect(involvementFor(pr(convo(c('sam', 6, 'cc @acme/web'))), 'me', [], ['acme/platform'])).toBeNull();
+  expect(involvementFor(pr(convo(c('sam', 6, 'cc @acme/platform-infra'))), 'me', [], ['acme/platform'])).toBeNull();
+  expect(involvementFor(pr(convo(c('sam', 6, 'cc @acme/platform'))), 'me')).toBeNull();
+});
+
+test('fetchReviewRequests looks teams up once per identity and counts their mentions (#213)', async () => {
+  let teamLookups = 0;
+  vi.stubGlobal('fetch', vi.fn((_url: string, init?: { body?: string }) => {
+    const { q } = JSON.parse(init!.body!).variables;
+    const data = !q
+      ? (teamLookups++, { viewer: { organizations: { nodes: [{ login: 'acme', teams: { nodes: [{ slug: 'platform' }, null] } }, null] } } })
+      : { search: { nodes: q.includes('involves:') ? [pr({ number: 5, comments: { nodes: [c('ann', 9, 'cc @acme/platform')] } })] : [] } };
+    return Promise.resolve({ ok: true, status: 200, headers: { get: () => null }, json: () => Promise.resolve({ data }) });
+  }));
+  const r = await fetchReviewRequests({ ...config.github, repos: ['a'] });
+  expect(teamLookups).toBe(1);
+  expect(r.requests.map(x => [x.number, x.reason, x.actor])).toEqual([[5, 'review_reply', 'ann']]);
+});
+
+test('fetchReviewRequests still runs when the team lookup fails (no read:org)', async () => {
+  vi.stubGlobal('fetch', vi.fn((_url: string, init?: { body?: string }) => {
+    const { q } = JSON.parse(init!.body!).variables;
+    const body = !q ? { errors: [{ message: 'Resource not accessible by integration' }] }
+      : { data: { search: { nodes: q.includes('involves:') ? [pr({ number: 5, comments: { nodes: [c('ann', 9, 'cc @me')] } })] : [] } } };
+    return Promise.resolve({ ok: true, status: 200, headers: { get: () => null }, json: () => Promise.resolve(body) });
+  }));
+  const r = await fetchReviewRequests({ ...config.github, repos: ['a'] });
+  expect(r.errors).toEqual([]);
+  expect(r.requests.map(x => [x.number, x.reason])).toEqual([[5, 'review_reply']]);
 });
 
 test('fetchReviewRequests drops follow-ups on PRs by ignoreAuthors, keeping explicit requests (#204)', async () => {

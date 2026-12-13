@@ -511,7 +511,8 @@ const newer = (a: string | undefined | null, b: string | null): boolean => !!a &
 // Commits are dated by the PR timeline (#210): a force push (rebase, amend)
 // by its event time; a plain commit by committedDate, since GitHub's
 // PullRequestCommit carries no push time (Commit.pushedDate is always null).
-export function involvementFor(node: ReviewRequestNode, username: string, ignoreAuthors: string[] = []): { reason: 'review_new_commits' | 'review_reply'; at: string; actor: string } | null {
+// teams are the user's "org/slug" names; an @org/slug mention counts like @username (#213).
+export function involvementFor(node: ReviewRequestNode, username: string, ignoreAuthors: string[] = [], teams: string[] = []): { reason: 'review_new_commits' | 'review_reply'; at: string; actor: string } | null {
   const me = username.toLowerCase();
   const mine = (c: GqlComment | null | undefined) => c?.author?.login?.toLowerCase() === me;
   // Ignored authors (#209) count like bots: their replies and commits raise nothing.
@@ -527,8 +528,8 @@ export function involvementFor(node: ReviewRequestNode, username: string, ignore
   const conversation = (node.comments?.nodes ?? []).filter((c): c is GqlComment => !!c);
   const lastMine = [reviewedAt, ...[...threads.flat(), ...conversation].filter(mine).map(c => c.createdAt ?? null)]
     .reduce<string | null>((a, b) => (newer(b, a) ? b : a), null);
-  // GitHub logins are letters, digits and hyphens: nothing to escape.
-  const mention = new RegExp(`@${username}(?![\\w-])`, 'i');
+  const handles = [username, ...teams].map(h => h.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const mention = new RegExp(`@(?:${handles.join('|')})(?![\\w-])`, 'i');
   const repliedInConversation = conversation.some(mine);
   const replies = [
     ...threads.filter(t => t.some(mine)).flat(),
@@ -548,6 +549,23 @@ export function requestedAtFor(node: ReviewRequestNode, username: string): strin
   const mine = events.filter(e => e.requestedReviewer?.login?.toLowerCase() === username.toLowerCase());
   const team = events.filter(e => e.requestedReviewer?.__typename === 'Team');
   return (mine.length ? mine : team).at(-1)?.createdAt ?? null;
+}
+
+const TEAMS_QUERY = `query($login: String!) {
+  viewer { organizations(first: 100) { nodes { login teams(first: 100, userLogins: [$login]) { nodes { slug } } } } }
+}`;
+
+// The user's teams as "org/slug", for team mentions (#213). Listing teams
+// needs read:org; without it the user still gets direct mentions, so a
+// failure here yields no teams rather than failing the refresh.
+async function teamsOf(login: string, token: string): Promise<string[]> {
+  try {
+    const data = await graphql<{ viewer?: { organizations?: { nodes?: ({ login?: string; teams?: { nodes?: ({ slug?: string } | null)[] | null } | null } | null)[] | null } | null } | null }>(TEAMS_QUERY, { login }, token);
+    return (data.viewer?.organizations?.nodes ?? []).flatMap(o =>
+      o?.login ? (o.teams?.nodes ?? []).flatMap(t => t?.slug ? [`${o.login}/${t.slug}`] : []) : []);
+  } catch {
+    return [];
+  }
 }
 
 // Open, non-draft PRs in the configured repos that request this user's
@@ -584,6 +602,7 @@ export async function fetchReviewRequests(cfg: GithubConfig, ignoreAuthors: stri
       // mentioned in (involves:), for #179's follow-ups.
       const who = [`review-requested:${g.username}`, `reviewed-by:${g.username} -author:${g.username}`, `involves:${g.username} -author:${g.username}`];
       const seen = new Set<string>();
+      const teams = await teamsOf(g.username, g.token);
       for (const [i, w] of who.entries()) {
         const q = `is:pr is:open draft:false ${w} ${g.repos.map(r => `repo:${r}`).join(' ')} sort:updated-desc`;
         const data = await graphql<{ search?: { nodes?: (ReviewRequestNode | null)[] | null } | null }>(REVIEW_REQUEST_SEARCH, { q, login: g.username }, g.token);
@@ -594,7 +613,7 @@ export async function fetchReviewRequests(cfg: GithubConfig, ignoreAuthors: stri
           if (seen.has(id)) continue;
           // Follow-ups on ignored authors' PRs raise nothing (#204); an explicit request still shows.
           if (i > 0 && isIgnoredAuthor(n.author?.login, ignoreAuthors)) continue;
-          const inv = i === 0 ? null : involvementFor(n, g.username, ignoreAuthors);
+          const inv = i === 0 ? null : involvementFor(n, g.username, ignoreAuthors, teams);
           if (i > 0 && !inv) continue;
           seen.add(id);
           requests.push({
