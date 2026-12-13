@@ -10,7 +10,7 @@
 //   left, 7 FYI.
 // - stateful: acked by event (CardState.acks): hidden while the event behind
 //   it (AttentionEvent.id) is unchanged. Comment reasons are governed by
-//   seen horizons instead; review_requested by its own dismissal.
+//   seen horizons instead; the review_* reasons by their own dismissal.
 // - source: what it is derived from. 'pr' = a PR alone (prAttention), card or
 //   no card; 'jira' = the Jira card alone; 'both' = needs the two.
 // Key order is the tie-break order within a rank.
@@ -23,6 +23,9 @@ export const REASONS = {
   qa_rejected: { priority: 1, stateful: true, source: 'jira' },
   ci_failing: { priority: 2, stateful: true, source: 'pr' },
   review_requested: { priority: 3, stateful: false, source: 'pr' },
+  // Someone else's PR you reviewed (#179): dismissed like review_requested.
+  review_new_commits: { priority: 3, stateful: false, source: 'pr' },
+  review_reply: { priority: 3, stateful: false, source: 'pr' },
   new_pr_comments: { priority: 3, stateful: false, source: 'pr' },
   new_jira_comments: { priority: 3, stateful: false, source: 'jira' },
   ready_to_merge: { priority: 4, stateful: true, source: 'pr' },

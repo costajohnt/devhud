@@ -117,15 +117,17 @@ export function demoFiled(cfg: JiraConfig): FiledCard[] {
   ];
 }
 
-// Teammates' PRs waiting on your review: the queue's review_requested source.
+// Teammates' PRs waiting on your review: the queue's review_* sources (#179).
 export function demoReviewRequests(cfg: GithubConfig): ReviewRequest[] {
   const org = cfg.org || 'acme';
-  const rr = (repo: string, number: number, title: string, author: string, days: number): ReviewRequest => ({
+  const rr = (repo: string, number: number, title: string, author: string, days: number, extra: Partial<ReviewRequest> = {}): ReviewRequest => ({
     id: `${org}/${repo}#${number}`, repo: `${org}/${repo}`, number, url: `https://github.com/${org}/${repo}/pull/${number}`,
-    title, author, requestedAt: iso(days), updatedAt: iso(days), dismissed: false,
+    title, author, requestedAt: iso(days), updatedAt: iso(days), dismissed: false, ...extra,
   });
   return [
     rr('api-gateway', 501, 'Retry webhook deliveries with jitter', 'sarah-dev', 1.5),
     rr('webapp', 503, 'Fix date picker timezone drift', 'mike-ui', 0.3),
+    rr('api-gateway', 497, 'Paginate audit log export', 'sarah-dev', 2, { requestedAt: null, reason: 'review_new_commits', actor: 'sarah-dev', at: iso(0.8) }),
+    rr('webapp', 499, 'Lazy-load settings panels', 'mike-ui', 3, { requestedAt: null, reason: 'review_reply', actor: 'mike-ui', at: iso(0.6) }),
   ];
 }
