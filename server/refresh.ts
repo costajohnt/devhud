@@ -886,7 +886,7 @@ async function readReviewRequests(config: Config, state: State): Promise<{
 }> {
   const previous = state.lastReviewRequests ?? state.snapshot?.reviewRequests ?? [];
   try {
-    const rr = await fetchReviewRequests(config.github);
+    const rr = await fetchReviewRequests(config.github, config.ignoreAuthors ?? []);
     const failed = new Set(rr.failedRepos.map(r => r.toLowerCase()));
     return { requests: [...rr.requests, ...previous.filter(r => failed.has(r.repo.toLowerCase()))], errors: rr.errors, degraded: failed };
   } catch (e) {
