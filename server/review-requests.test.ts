@@ -165,6 +165,12 @@ test('involvementFor: a reply to the user raises until they review or comment ag
   // A thread the user never wrote in, and bots, do not count.
   expect(involvementFor(pr(thread(c('ann', 5), c('sam', 6))), 'me')).toBeNull();
   expect(involvementFor(pr(thread(c('me', 5), c('ci[bot]', 6))), 'me')).toBeNull();
+  // ...unless a comment there mentions the user (#214): only that comment counts, and not before their review.
+  const noReview = { reviews: { nodes: [] } };
+  expect(involvementFor(pr({ ...thread(c('ann', 5), c('sam', 6, 'cc @me'), c('ann', 7)), ...noReview }), 'me')).toEqual({ reason: 'review_reply', at: T(6), actor: 'sam' });
+  expect(involvementFor(pr({ ...thread(c('ann', 5), c('sam', 6, 'cc @meg')), ...noReview }), 'me')).toBeNull();
+  expect(involvementFor(pr({ ...thread(c('ci[bot]', 6, '@me')), ...noReview }), 'me')).toBeNull();
+  expect(involvementFor(pr(thread(c('sam', 4, '@me'))), 'me')).toBeNull();
   // Conversation: a mention raises (not a longer login), as does any comment after one of theirs.
   const convo = (...cs: ReturnType<typeof c>[]) => ({ comments: { nodes: cs }, reviews: { nodes: [] } });
   expect(involvementFor(pr(convo(c('sam', 6, 'ping @me please'))), 'me')).toEqual({ reason: 'review_reply', at: T(6), actor: 'sam' });
