@@ -155,6 +155,15 @@ test('involvementFor: a reply to the user raises until they review or comment ag
   expect(involvementFor(pr({ comments: { nodes: [c('sam', 4, '@me')] } }), 'me')).toBeNull();
 });
 
+test('involvementFor: replies and head commits by ignoreAuthors raise nothing (#209)', () => {
+  const thread = (...cs: ReturnType<typeof c>[]) => ({ reviewThreads: { nodes: [{ comments: { nodes: cs } }] } });
+  expect(involvementFor(pr(head(7, 'Rovo')), 'me', ['rovo'])).toBeNull();
+  expect(involvementFor(pr(thread(c('me', 5), c('rovo', 6))), 'me', ['Rovo'])).toBeNull();
+  // A later human reply still raises past the ignored one.
+  expect(involvementFor(pr(thread(c('me', 5), c('Rovo', 6), c('ann', 7))), 'me', ['Rovo'])).toEqual({ reason: 'review_reply', at: T(7), actor: 'ann' });
+  expect(involvementFor(pr(head(7)), 'me', ['Rovo'])).toEqual({ reason: 'review_new_commits', at: T(7), actor: 'sam' });
+});
+
 test('fetchReviewRequests adds involved PRs once, a request winning over a follow-up', async () => {
   vi.stubGlobal('fetch', vi.fn((_url: string, init?: { body?: string }) => {
     const { q, login } = JSON.parse(init!.body!).variables;
