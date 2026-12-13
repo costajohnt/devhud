@@ -1,6 +1,6 @@
 import type { Pr, PrComment, GithubConfig, CiStatus, ReviewState, ReviewRequest } from './types.ts';
 import { qualifyRepo } from './config.ts';
-import { isBotLogin } from './classify.ts';
+import { isBotLogin, isIgnoredAuthor } from './classify.ts';
 
 // Minimal shapes for the slices of the GitHub responses this file actually
 // reads — not full API types, just what's used below. PR discovery is one
@@ -545,7 +545,7 @@ export function requestedAtFor(node: ReviewRequestNode, username: string): strin
 // repo: qualifiers OR together, so the extra cost is one request a refresh.
 // failedRepos lists every repo whose search did not answer, so the caller
 // can keep last-known entries for exactly those and trust the rest.
-export async function fetchReviewRequests(cfg: GithubConfig): Promise<{ requests: ReviewRequest[]; errors: string[]; failedRepos: string[] }> {
+export async function fetchReviewRequests(cfg: GithubConfig, ignoreAuthors: string[] = []): Promise<{ requests: ReviewRequest[]; errors: string[]; failedRepos: string[] }> {
   // Keyed by token, not username: one account with two fine-grained tokens
   // (one per org) needs both searches. GitHub search silently drops a repo:
   // the token can't see, so sharing the first token would lose the other
@@ -582,6 +582,8 @@ export async function fetchReviewRequests(cfg: GithubConfig): Promise<{ requests
           const repo = n.repository.nameWithOwner;
           const id = `${repo}#${n.number}`;
           if (seen.has(id)) continue;
+          // Follow-ups on ignored authors' PRs raise nothing (#204); an explicit request still shows.
+          if (i > 0 && isIgnoredAuthor(n.author?.login, ignoreAuthors)) continue;
           const inv = i === 0 ? null : involvementFor(n, g.username);
           if (i > 0 && !inv) continue;
           seen.add(id);
