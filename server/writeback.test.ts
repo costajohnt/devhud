@@ -1442,8 +1442,7 @@ test('auto-start review: a card whose linked PR is merged or closed is never sta
   } finally { restore(); }
 });
 
-test('auto-start review: a branch whose head commit is older than the card-state window, or undated, is not a start', async () => {
-  // Title kept for test identity; the window is now AUTO_START_BRANCH_DAYS.
+test('auto-start review: a branch whose head commit is older than AUTO_START_BRANCH_DAYS, or undated, is not a start', async () => {
   const restore = silence();
   try {
     const day = 86_400_000;
