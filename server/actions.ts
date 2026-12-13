@@ -2,6 +2,7 @@ import { cardState } from './state.ts';
 import { STATE_REASONS } from './classify.ts';
 import { QUEUE_REASONS, rebuildQueue } from './queue.ts';
 import { KEY_RE } from './writeback.ts';
+import { entryFingerprint, hideAckedEntries } from './entry-acks.ts';
 import type { Ack, State, Config, ActionResult, NewComment, AttentionEvent } from './types.ts';
 
 // "owner/repo#123". Has a slash and a '#', so it can never be __proto__ and
@@ -61,7 +62,11 @@ export function applyAction(args: {
   const result = applyActionToSnapshot(args);
   // Every action can change attention, so the queue is rebuilt
   // from the edited snapshot rather than patched alongside it.
-  if (!('error' in result) && args.state.snapshot) rebuildQueue(args.state.snapshot, args.config.jira.statuses, args.state.queueSeen, args.state.autoTransitioned);
+  const snap = args.state.snapshot;
+  if (!('error' in result) && snap) {
+    rebuildQueue(snap, args.config.jira.statuses, args.state.queueSeen, args.state.autoTransitioned);
+    snap.needsAttention = hideAckedEntries(snap.needsAttention, args.state.entryAcks);
+  }
   return result;
 }
 
@@ -96,6 +101,16 @@ function applyActionToSnapshot({ state, type, key, reason }: {
     rr.dismissed = true;
     (state.prs ??= {})[key] = { dismissedAt: rr.updatedAt };
     return { ok: true, jiraStatus: null };
+  }
+  // Any other entry (#203), e.g. from a newer AttentionSource or a reason the
+  // card and PR paths below don't own: acked by its id, kept hidden until
+  // its source renders it differently.
+  if (type === 'ack' && typeof reason === 'string' && !(QUEUE_REASONS.includes(reason) && (KEY_RE.test(key) || PR_REF_RE.test(key)))) {
+    const e = state.snapshot?.needsAttention.find(x => x.id === `${key}:${reason}`);
+    if (e) {
+      (state.entryAcks ??= {})[e.id] = entryFingerprint(e);
+      return { ok: true, jiraStatus: null };
+    }
   }
   // One of the user's card-less PRs: same per-reason semantics as a card
   // (comments advance the seen horizon, state reasons mute while true), and

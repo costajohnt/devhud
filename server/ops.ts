@@ -11,6 +11,7 @@ import { loadState, emptySnapshot } from './state.ts';
 import { refresh } from './refresh.ts';
 import { rebuildQueue } from './queue.ts';
 import { applyAction } from './actions.ts';
+import { hideAckedEntries } from './entry-acks.ts';
 import { performWrite } from './writeback.ts';
 import { probeDevhud, serverAppearsRunning, splitBrainError, saveStateGuarded, readApiToken, tokenHeaders } from './transport.ts';
 import type { Config, Snapshot, WriteResult } from './types.ts';
@@ -50,6 +51,7 @@ export async function opSnapshot(ctx: OpCtx): Promise<Snapshot | OpError> {
   // the groups so the CLI/MCP don't report an empty Needs Attention until the
   // next refresh. Cheap and pure, so always rebuilt on this path.
   rebuildQueue(snap, ctx.config.jira.statuses, state.queueSeen, state.autoTransitioned);
+  snap.needsAttention = hideAckedEntries(snap.needsAttention, state.entryAcks);
   return snap;
 }
 
