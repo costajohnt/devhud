@@ -129,10 +129,12 @@ export function statusAttention(cs: CardState): { attention: string[]; events: E
 // How long per-card state survives unseen (refresh.ts prunes after this), and
 // so how old a merge can be and still raise merged_not_in_test.
 export const CARD_STATE_RETENTION_DAYS = 90;
-// Recent enough to still be news: a merge for merged_not_in_test, a branch
-// head commit for auto-start (#176). An unknown or unparseable time is not.
-export const withinRetention = (at: string | null | undefined, now: string): boolean =>
-  !!at && Date.parse(now) - Date.parse(at) < CARD_STATE_RETENTION_DAYS * 86_400_000;
+// How recent a branch head commit must be to count as an auto-start (#176).
+export const AUTO_START_BRANCH_DAYS = 14;
+// Recent enough to still be news: less than `days` before now. An unknown or
+// unparseable time is not.
+export const withinDays = (at: string | null | undefined, now: string, days: number): boolean =>
+  !!at && Date.parse(now) - Date.parse(at) < days * 86_400_000;
 
 export interface ClassifyResult {
   attention: string[];
@@ -249,7 +251,7 @@ export function classifyCard({ card, pr, cs, statuses, username, usernames, igno
   // Merges older than the card-state retention window never flag: a card
   // whose state was pruned (Done, quiet for 90 days) and then reopened has
   // lost its reachedTestAt, and its months-old merge is not news.
-  const recentMerge = !pr?.mergedAt || withinRetention(pr.mergedAt, now);
+  const recentMerge = !pr?.mergedAt || withinDays(pr.mergedAt, now, CARD_STATE_RETENTION_DAYS);
   if (pr?.state === 'merged' && recentMerge && isPreTest(card, statuses) && !reachedTestSinceMerge(cs, pr)) {
     raise('merged_not_in_test', { id: `${pr.repo}#${pr.number}`, at: pr.mergedAt, actor: null });
   }
@@ -269,8 +271,7 @@ export function classifyCard({ card, pr, cs, statuses, username, usernames, igno
       // AUTO_TRANSITIONED_FYI_DAYS at most: a bounce out and back between
       // two refreshes is never seen. Records from before #175 carry no pr
       // and are not news.
-      const stale = Date.parse(now) - Date.parse(rec.at) > AUTO_TRANSITIONED_FYI_DAYS * 86_400_000;
-      if (rec.pr && inTest && !rec.leftTest && !stale) raise('auto_transitioned', { id, at: rec.at, actor: 'devhud' });
+      if (rec.pr && inTest && !rec.leftTest && withinDays(rec.at, now, AUTO_TRANSITIONED_FYI_DAYS)) raise('auto_transitioned', { id, at: rec.at, actor: 'devhud' });
     } else if (!rec.skipped && !rec.readBackPending) {
       // A decision: a readiness block or the multi-PR label while the merge
       // is still unhandled; a POSTed move that failed or read back as some
