@@ -353,10 +353,20 @@ export interface ReviewRequest {
   dismissed: boolean;
 }
 
-// One Needs Attention entry (server/queue.ts): a single pending thing on
-// one card, e.g. CI failing or unread PR comments. id is `${key}:${reason}`.
+// One Needs Attention entry (server/queue.ts): a single pending thing, e.g.
+// CI failing or unread PR comments, from one AttentionSource. It need not
+// have a card (#178): cardKey says which, so the UI never asks the source.
+// id is `${key}:${reason}`.
 export interface QueueEntry {
   id: string;
+  // The AttentionSource that produced it, e.g. 'jira' or 'github'. Optional:
+  // absent in snapshots persisted before #178.
+  source?: string;
+  // The board card this entry opens, or null when it has none. Optional:
+  // absent before #178, where kind 'card' meant cardKey = key.
+  cardKey?: string | null;
+  // Who caused it (reviewer, commenter, mover), when known.
+  actor?: string | null;
   // 'card': key is a Jira key on the board. 'pr': key is a PR ref
   // ("owner/repo#n") with no card, e.g. a review request.
   kind: 'card' | 'pr';
