@@ -1,5 +1,6 @@
 import { test, expect } from 'vitest';
-import { buildQueue } from './queue.ts';
+import { ATTENTION_SOURCES, buildQueue } from './queue.ts';
+import type { AttentionSource } from './queue.ts';
 import { applyAction } from './actions.ts';
 import { classifyCard, statusGroups } from './classify.ts';
 import { emptyState, emptySnapshot, cardState } from './state.ts';
@@ -38,6 +39,22 @@ test('one entry per reason, ranked by the rule table then longest waiting', () =
   expect(comments.url).toBe('https://gh/pr/7');
   expect(q[0]!.detail).toBe('lint');
   expect(q[3]!.title).toBe('PR merged, move P-4 to In Test');
+});
+
+// #178: entries carry source, actor and an optional cardKey, and a new source
+// plugs in through AttentionSource without the tracker sources changing.
+test('entries name their source, actor and card; a plugged-in card-less source ranks alongside', () => {
+  const ev = { id: '10', at: '2026-07-02T00:00:00Z', actor: 'Kevin' };
+  const extra: AttentionSource = {
+    name: 'calendar',
+    entries: () => [{ id: 'cal:1:meeting', source: 'calendar', cardKey: null, actor: 'Pat', kind: 'pr', key: 'cal:1', summary: 'Standup',
+      reason: 'meeting', priority: 1, title: 'Standup in 5 minutes', detail: null, url: 'https://cal/1', at: null }],
+  };
+  const q = buildQueue(groups(item({ key: 'P-3', attention: ['qa_rejected'], events: { qa_rejected: ev } })), statuses, [], [], undefined, undefined, [...ATTENTION_SOURCES, extra]);
+  expect(q.map(e => [e.id, e.source, e.cardKey, e.actor])).toEqual([
+    ['P-3:qa_rejected', 'jira', 'P-3', 'Kevin'],
+    ['cal:1:meeting', 'calendar', null, 'Pat'],
+  ]);
 });
 
 // The rank comes from the table alone (#173); QA waiting is said in the title.

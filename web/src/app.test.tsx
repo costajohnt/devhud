@@ -539,6 +539,16 @@ test('a review-request entry links to the PR instead of selecting a card', () =>
   expect(main.textContent).toContain('Review requested');
 });
 
+// #178: cardKey, not the source or kind, decides whether a row opens a card.
+test('an entry with cardKey null links out; one with a cardKey selects that card', () => {
+  const other: QueueEntry = { ...entry('cal:1', 'meeting'), source: 'calendar', cardKey: null, url: 'https://cal/1' };
+  act(() => { es().emit(snap({ groups: inProgress(item()), needsAttention: [other, { ...entry('P-1'), cardKey: 'P-1' }] })); });
+  const [first, second] = [...host.querySelectorAll('#queue .queue-main')];
+  expect(first!.tagName).toBe('A');
+  expect(first!.getAttribute('href')).toBe('https://cal/1');
+  expect(second!.tagName).toBe('BUTTON');
+});
+
 // Review finding: queue entries saved before review requests existed have no
 // kind and rendered as PR links until the first refresh.
 test('a queue entry with no kind (older snapshot) still selects its card', () => {
