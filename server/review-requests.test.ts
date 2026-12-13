@@ -172,6 +172,19 @@ test('fetchReviewRequests adds involved PRs once, a request winning over a follo
   ]);
 });
 
+test('fetchReviewRequests drops follow-ups on PRs by ignoreAuthors, keeping explicit requests (#204)', async () => {
+  const rovo = { author: { login: 'rovo-dev' } };
+  vi.stubGlobal('fetch', vi.fn((_url: string, init?: { body?: string }) => {
+    const { q } = JSON.parse(init!.body!).variables;
+    const nodes = q.includes('review-requested:') ? [pr({ number: 1, ...rovo })]
+      : q.includes('reviewed-by:') ? [pr({ number: 2, ...rovo, ...head(7) }), pr({ number: 3, ...head(7) })]
+      : [pr({ number: 4, ...rovo, comments: { nodes: [c('ann', 9, 'cc @me')] } })];
+    return Promise.resolve({ ok: true, status: 200, headers: { get: () => null }, json: () => Promise.resolve({ data: { search: { nodes } } }) });
+  }));
+  const r = await fetchReviewRequests({ ...config.github, repos: ['a'] }, ['Rovo']);
+  expect(r.requests.map(x => [x.number, x.reason])).toEqual([[1, undefined], [3, 'review_new_commits']]);
+});
+
 test('follow-ups become rank 3 PR entries titled by reason, and ack by PR ref until the PR changes', () => {
   const q = buildQueue([], statuses, [
     rr({ id: 'o/a#2', number: 2, reason: 'review_new_commits', actor: 'sam', at: T(7) }),
