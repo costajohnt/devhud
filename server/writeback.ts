@@ -14,7 +14,7 @@ import { refresh } from './refresh.ts';
 import { DEFAULT_AUTO_TRANSITION, loadConfig } from './config.ts';
 import { fetchBranches } from './github.ts';
 import { mentions } from './link.ts';
-import { autoStartId, autoTransitionId, hasQaInstructions, isAutoStartId, isBlocked, isCanceled, isDone, isPreTest, isTodo, primaryStatus, sameStatus, withinRetention } from './classify.ts';
+import { autoStartId, autoTransitionId, hasQaInstructions, isAutoStartId, isBlocked, isCanceled, isDone, isPreTest, isTodo, primaryStatus, sameStatus, withinDays, AUTO_START_BRANCH_DAYS } from './classify.ts';
 import { adfToText, basicAuth, fetchStatusChanges, jiraFetch, statusCategory, type AdfNode } from './jira.ts';
 import type { AutoTransitionConfig, AutoTransitionRecord, Card, Config, Item, JiraConfig, Pr, Snapshot, State, StatusNames, WriteGateResult, WriteResult } from './types.ts';
 
@@ -668,7 +668,7 @@ export async function autoTransitionMergedCards({ state, configPath, loadConfigF
 //    link), else, for a card with no linked PR at all, a branch in a
 //    configured repo names its key (link.ts mentions: word-bounded, so
 //    PROJ-1 is not PROJ-12) and its head commit is within
-//    CARD_STATE_RETENTION_DAYS (withinRetention, the merged rule's window).
+//    AUTO_START_BRANCH_DAYS (classify.ts withinDays).
 //    A merged or closed PR's leftover branch never counts. Branches come from
 //    the paged refs query (github.ts fetchBranches), sent only when some
 //    eligible card has no PR. A repo whose query fails (no identity, no
@@ -723,10 +723,9 @@ export async function autoTransitionStartedCards({ state, configPath, loadConfig
   if (noPr.length) {
     const { branches, errors } = await fetchBranchesFn(config.github, projectKey);
     for (const e of errors) console.error(`auto-transition: branch lookup failed — ${e}`);
-    // Same window as a merge raising merged_not_in_test: an older branch head
-    // is not work starting now (and enabling the flag must not sweep every
-    // card with an ancient branch).
-    const recent = branches.filter(b => withinRetention(b.committedAt, now()));
+    // An older branch head is not work starting now (and enabling the flag
+    // must not sweep every card with an ancient branch).
+    const recent = branches.filter(b => withinDays(b.committedAt, now(), AUTO_START_BRANCH_DAYS));
     for (const item of noPr) {
       const b = recent.find(b => mentions(b.name, item.key));
       if (b) triggers.set(item.key, { branch: `${b.repo}:${b.name}` });
