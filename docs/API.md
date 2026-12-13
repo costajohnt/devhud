@@ -221,11 +221,14 @@ The full snapshot returned by `/api/refresh` and (once populated) `/api/data`:
 
 ### QueueEntry (Needs Attention)
 
-Built by `server/queue.ts` from every board item's `attention` list: one entry per (card, reason). The type keeps its old name. The rules live in `server/reasons.ts`; docs/ARCHITECTURE.md has the conditions.
+Built by `server/queue.ts` from its `ATTENTION_SOURCES` (each an `AttentionSource`: in-flight cards, card-less PRs, review requests): one entry per (card or PR, reason). A new source is one more `AttentionSource`; the UI renders any entry from its fields, opening `cardKey` when set and `url` otherwise. The type keeps its old name. The rules live in `server/reasons.ts`; docs/ARCHITECTURE.md has the conditions.
 
 ```
 {
   id: string,            // "<key>:<reason>"
+  source?: string,       // the AttentionSource that built it: 'jira' (cards) or 'github' (card-less PRs, review requests)
+  cardKey?: string | null, // the board card it opens, null when it has none (#178); absent in older snapshots
+  actor?: string | null, // who caused it (reviewer, commenter, mover), when known
   kind: 'card' | 'pr',   // 'pr': key is a PR ref "owner/repo#n" with no card (review requests)
   key: string, summary: string,
   reason: 'changes_requested' | 'qa_rejected' | 'ci_failing' | 'review_requested' | 'new_pr_comments'

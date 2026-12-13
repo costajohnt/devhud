@@ -14,6 +14,10 @@ function QueueText({ e }: { e: QueueEntry }) {
   );
 }
 
+// The card an entry opens, or null (#178). Entries saved before cardKey
+// existed fall back to kind: no kind (pre review requests) or 'card' = key.
+const cardOf = (e: QueueEntry): string | null => e.cardKey !== undefined ? e.cardKey : e.kind !== 'pr' ? e.key : null;
+
 // Needs Attention (#172): what needs the developer right now, across every
 // in-flight card, ranked. Server-built (server/queue.ts); this only renders
 // it. "Done" acks just that entry, so the card's other entries stay put; a
@@ -36,13 +40,12 @@ export function QueuePanel({ data, onSelect, act, actionInFlight }: {
         <p class="queue-empty">Nothing needs you right now.</p>
       ) : (
         <ol class="queue-list">
-          {queue.map(e => (
+          {queue.map(e => { const cardKey = cardOf(e); return (
             <li key={e.id} class="pr-row queue-row">
               <span class={rankPill(e.priority).cls}>{rankPill(e.priority).text}</span>
-              {/* No kind = a queue saved before review requests existed: a card. */}
-              {e.kind !== 'pr' ? (
-                <button type="button" class="pr-row-main queue-main" onClick={() => onSelect(e.key)} title={e.summary}>
-                  <span class="pr-row-id">{e.key}</span>
+              {cardKey ? (
+                <button type="button" class="pr-row-main queue-main" onClick={() => onSelect(cardKey)} title={e.summary}>
+                  <span class="pr-row-id">{cardKey}</span>
                   <QueueText e={e} />
                 </button>
               ) : (
@@ -63,7 +66,7 @@ export function QueuePanel({ data, onSelect, act, actionInFlight }: {
                 Done
               </button>
             </li>
-          ))}
+          ); })}
         </ol>
       )}
     </section>

@@ -25,7 +25,7 @@ function entry(item: Item, reason: string, statuses: JiraStatuses, ledger?: Ledg
   if (!isReason(reason)) return null;
   const ev = item.events?.[reason];
   const base = {
-    id: `${item.key}:${reason}`, kind: 'card' as const, key: item.key, summary: item.summary, reason, priority: REASONS[reason].priority as number, detail: null as string | null, at: item.updatedAt,
+    id: `${item.key}:${reason}`, source: 'jira', cardKey: item.key as string | null, actor: ev?.actor ?? null, kind: 'card' as const, key: item.key, summary: item.summary, reason, priority: REASONS[reason].priority as number, detail: null as string | null, at: item.updatedAt,
     ...(ev?.id ? { eventId: ev.id } : {}),
   };
   switch (reason) {
@@ -89,48 +89,74 @@ const firstSeen = (e: QueueEntry, seen: Record<string, string> | undefined): Que
   return at ? { ...e, at } : e;
 };
 
-// Highest rank first; within a rank, whoever has waited longest first
-// (entries with no timestamp last).
-export function buildQueue(groups: StatusGroup[], statuses: JiraStatuses, reviewRequests: ReviewRequest[] = [], unlinkedPrs: UnlinkedPr[] = [], seen?: Record<string, string>, ledger?: Ledger): QueueEntry[] {
-  const out: QueueEntry[] = [];
-  // The user's PRs with no card: the same PR reasons a card's PR produces,
-  // rendered through the same entry() as an item keyed by the PR ref.
-  for (const u of unlinkedPrs) {
-    if (!u.pr) continue;
+// What a source reads from: the refreshed board and its side lists.
+export interface QueueInput {
+  groups: StatusGroup[];
+  statuses: JiraStatuses;
+  reviewRequests: ReviewRequest[];
+  unlinkedPrs: UnlinkedPr[];
+  ledger?: Ledger;
+}
+
+// A Needs Attention source (#178): turns the input into entries, each with
+// its own source, title, url, actor, at, priority and optional cardKey. A new
+// source is one more row in ATTENTION_SOURCES; the UI renders any entry
+// from those fields and never branches on the source.
+export interface AttentionSource {
+  name: string;
+  entries(input: QueueInput): QueueEntry[];
+}
+
+const nonNull = <T>(x: T | null): x is T => x !== null;
+
+// The user's PRs with no card: the same PR reasons a card's PR produces,
+// rendered through the same entry() as an item keyed by the PR ref.
+const unlinkedPrSource: AttentionSource = {
+  name: 'github',
+  entries: ({ unlinkedPrs, statuses }) => unlinkedPrs.flatMap(u => {
+    if (!u.pr) return [];
     const key = `${u.repo}#${u.number}`;
     const asItem: Item = {
       key, summary: u.title, jiraStatus: '', jiraUrl: u.url, attention: u.attention ?? [], events: u.events,
       newComments: u.newComments ?? [], comments: [], pr: u.pr, createdAt: null, updatedAt: u.updatedAt ?? null,
       daysSinceActivity: null,
     };
-    for (const reason of asItem.attention) {
-      const e = entry(asItem, reason, statuses);
-      if (e) out.push(firstSeen({ ...e, kind: 'pr', summary: `${key} ${u.title}` }, seen));
-    }
-  }
-  // Someone else's PR waiting on your review: no card, keyed by the PR ref.
-  for (const rr of reviewRequests) {
-    if (rr.dismissed) continue;
-    out.push({
-      id: `${rr.id}:review_requested`, kind: 'pr', key: rr.id, summary: rr.title, reason: 'review_requested',
-      priority: REASONS.review_requested.priority as number, title: `Review requested: ${rr.id} ${rr.title}${rr.author ? ` (${rr.author})` : ''}`,
-      detail: null, url: rr.url, at: rr.requestedAt ?? rr.updatedAt,
-    });
-  }
-  for (const { items } of groups) {
-    for (const item of items) {
-      for (const reason of item.attention) {
-        const e = entry(item, reason, statuses, ledger);
-        if (e) out.push(firstSeen(e, seen));
-      }
-    }
-  }
+    return asItem.attention.map(r => entry(asItem, r, statuses)).filter(nonNull)
+      .map(e => ({ ...e, source: 'github', cardKey: null, kind: 'pr' as const, summary: `${key} ${u.title}` }));
+  }),
+};
+
+// Someone else's PR waiting on your review: no card, keyed by the PR ref.
+const reviewRequestSource: AttentionSource = {
+  name: 'github-review',
+  entries: ({ reviewRequests }) => reviewRequests.filter(rr => !rr.dismissed).map(rr => ({
+    id: `${rr.id}:review_requested`, source: 'github', cardKey: null, actor: rr.author || null, kind: 'pr' as const, key: rr.id, summary: rr.title, reason: 'review_requested',
+    priority: REASONS.review_requested.priority as number, title: `Review requested: ${rr.id} ${rr.title}${rr.author ? ` (${rr.author})` : ''}`,
+    detail: null, url: rr.url, at: rr.requestedAt ?? rr.updatedAt,
+  })),
+};
+
+// The tracker's in-flight cards: one entry per (card, attention reason).
+const cardSource: AttentionSource = {
+  name: 'jira',
+  entries: ({ groups, statuses, ledger }) => groups.flatMap(({ items }) =>
+    items.flatMap(item => item.attention.map(r => entry(item, r, statuses, ledger)).filter(nonNull))),
+};
+
+export const ATTENTION_SOURCES: readonly AttentionSource[] = [unlinkedPrSource, reviewRequestSource, cardSource];
+
+// Highest rank first; within a rank, whoever has waited longest first
+// (entries with no timestamp last).
+export function buildQueue(groups: StatusGroup[], statuses: JiraStatuses, reviewRequests: ReviewRequest[] = [], unlinkedPrs: UnlinkedPr[] = [], seen?: Record<string, string>, ledger?: Ledger, sources: readonly AttentionSource[] = ATTENTION_SOURCES): QueueEntry[] {
+  const input: QueueInput = { groups, statuses, reviewRequests, unlinkedPrs, ledger };
+  const out = sources.flatMap(s => s.entries(input)).map(e => firstSeen(e, seen));
   // QUEUE_REASONS order breaks ties, so red CI lists before the review on
-  // the same PR.
+  // the same PR. A reason outside the table (a new source's own) sorts after.
+  const reasonRank = (r: string) => { const i = QUEUE_REASONS.indexOf(r); return i < 0 ? QUEUE_REASONS.length : i; };
   return out.sort((a, b) =>
     a.priority - b.priority
     || (a.at && b.at ? a.at.localeCompare(b.at) : a.at ? -1 : b.at ? 1 : 0)
-    || QUEUE_REASONS.indexOf(a.reason) - QUEUE_REASONS.indexOf(b.reason)
+    || reasonRank(a.reason) - reasonRank(b.reason)
     || a.key.localeCompare(b.key));
 }
 
