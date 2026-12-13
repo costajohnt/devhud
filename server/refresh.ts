@@ -1,6 +1,7 @@
 import { cardState } from './state.ts';
 import { linkPrsToCards, unlinked } from './link.ts';
 import { buildQueue } from './queue.ts';
+import { hideAckedEntries, pruneEntryAcks } from './entry-acks.ts';
 import { JIRA_ONLY_REASONS, PR_ACK_REASONS, REASONS, isReason } from './reasons.ts';
 import { CARD_STATE_RETENTION_DAYS, autoStartId, autoTransitionId, prAttention, applyAcks, classifyCard, markReachedTest, isTodo, isDone, isCanceled, isBlocked, isPreTest, isIgnoredAuthor, isBotLogin, sameStatus, githubNewComment, jiraNewComment, startAttention, statusAttention, statusGroups, type ClassifyResult } from './classify.ts';
 import { fetchJiraCards, fetchFiledCards, fetchStatusChanges, doneWatermark } from './jira.ts';
@@ -198,7 +199,9 @@ export function buildSnapshot({ cards, prs, state, config, errors, degradedPrRep
 
   pruneState({ state, cards, prs, nowIso, jiraFailed: !!errors.jira, doneCards: board.doneCards, degraded, reviewRequests, degradedRequestRepos, queue: unstamped, items });
 
-  const needsAttention = buildQueue(groups, statuses, requests, unlinkedPrs, state.queueSeen, state.autoTransitioned);
+  // Id acks (#203) live while their entry does; any failed fetch keeps them.
+  if (!errors.jira && !errors.github && !degraded && degradedRequestRepos !== 'all' && !degradedRequestRepos.size) pruneEntryAcks(state.entryAcks, unstamped);
+  const needsAttention = hideAckedEntries(buildQueue(groups, statuses, requests, unlinkedPrs, state.queueSeen, state.autoTransitioned), state.entryAcks);
   return {
     updatedAt: new Date().toISOString(),
     dataAsOf,
