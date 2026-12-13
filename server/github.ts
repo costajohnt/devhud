@@ -459,7 +459,7 @@ fragment Checks on StatusCheckRollup {
 
 interface PrSearchData { search?: { nodes?: (Partial<GqlPr> | null)[] | null } | null }
 
-// The user's latest submitted review, the head commit, and recent comments
+// The user's latest submitted review, recent pushes, and recent comments
 // ride along so involvementFor can tell what changed since (#179).
 const REVIEW_REQUEST_SEARCH = `query($q: String!, $login: String!) {
   search(query: $q, type: ISSUE, first: 50) {
@@ -472,7 +472,12 @@ const REVIEW_REQUEST_SEARCH = `query($q: String!, $login: String!) {
           nodes { ... on ReviewRequestedEvent { createdAt requestedReviewer { __typename ... on User { login } } } }
         }
         reviews(author: $login, states: [APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED], last: 1) { nodes { submittedAt } }
-        commits(last: 1) { nodes { commit { committedDate author { user { login } } } } }
+        pushes: timelineItems(itemTypes: [PULL_REQUEST_COMMIT, HEAD_REF_FORCE_PUSHED_EVENT], last: 10) {
+          nodes {
+            ... on PullRequestCommit { commit { committedDate author { user { login } } } }
+            ... on HeadRefForcePushedEvent { createdAt actor { login } }
+          }
+        }
         comments(last: 30) { nodes { createdAt body author { login } } }
         reviewThreads(last: 20) { nodes { comments(last: 10) { nodes { createdAt author { login } } } } }
       }
@@ -487,7 +492,10 @@ interface ReviewRequestNode {
   repository?: { nameWithOwner?: string } | null;
   timelineItems?: { nodes?: ({ createdAt?: string; requestedReviewer?: { __typename?: string; login?: string } | null } | null)[] | null } | null;
   reviews?: { nodes?: ({ submittedAt?: string | null } | null)[] | null } | null;
-  commits?: { nodes?: ({ commit?: { committedDate?: string; author?: { user?: { login?: string } | null } | null } | null } | null)[] | null } | null;
+  pushes?: { nodes?: ({
+    commit?: { committedDate?: string; author?: { user?: { login?: string } | null } | null } | null;
+    createdAt?: string; actor?: { login?: string } | null;
+  } | null)[] | null } | null;
   comments?: { nodes?: (GqlComment | null)[] | null } | null;
   reviewThreads?: { nodes?: ({ comments?: { nodes?: (GqlComment | null)[] | null } | null } | null)[] | null } | null;
 }
@@ -500,19 +508,20 @@ const newer = (a: string | undefined | null, b: string | null): boolean => !!a &
 // or comment. A reply is another human's comment in a review thread they
 // wrote in, or a conversation comment that mentions them or follows one of
 // theirs. The user's own and bots' activity never raises.
-// shortcut: committedDate, not push time, dates the head commit; a push of an
-// old local commit after the review is missed. Upgrade to timeline
-// HEAD_REF_FORCE_PUSHED / PULL_REQUEST_COMMIT events if that bites.
+// Commits are dated by the PR timeline (#210): a force push (rebase, amend)
+// by its event time; a plain commit by committedDate, since GitHub's
+// PullRequestCommit carries no push time (Commit.pushedDate is always null).
 export function involvementFor(node: ReviewRequestNode, username: string, ignoreAuthors: string[] = []): { reason: 'review_new_commits' | 'review_reply'; at: string; actor: string } | null {
   const me = username.toLowerCase();
   const mine = (c: GqlComment | null | undefined) => c?.author?.login?.toLowerCase() === me;
   // Ignored authors (#209) count like bots: their replies and commits raise nothing.
   const human = (login: string | undefined): login is string => !!login && login.toLowerCase() !== me && !isBotLogin(login) && !isIgnoredAuthor(login, ignoreAuthors);
   const reviewedAt = node.reviews?.nodes?.at(-1)?.submittedAt ?? null;
-  const head = node.commits?.nodes?.at(-1)?.commit;
-  const headBy = head?.author?.user?.login;
-  if (reviewedAt && newer(head?.committedDate, reviewedAt) && (!headBy || human(headBy))) {
-    return { reason: 'review_new_commits', at: head!.committedDate!, actor: headBy ?? '' };
+  const push = (node.pushes?.nodes ?? [])
+    .map(p => p?.createdAt ? { at: p.createdAt, by: p.actor?.login } : { at: p?.commit?.committedDate, by: p?.commit?.author?.user?.login })
+    .reduce<{ at?: string; by?: string } | null>((a, b) => (newer(b.at, a?.at ?? null) ? b : a), null);
+  if (reviewedAt && push && newer(push.at, reviewedAt) && (!push.by || human(push.by))) {
+    return { reason: 'review_new_commits', at: push.at!, actor: push.by ?? '' };
   }
   const threads = (node.reviewThreads?.nodes ?? []).map(t => (t?.comments?.nodes ?? []).filter((c): c is GqlComment => !!c));
   const conversation = (node.comments?.nodes ?? []).filter((c): c is GqlComment => !!c);
