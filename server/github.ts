@@ -479,7 +479,7 @@ const REVIEW_REQUEST_SEARCH = `query($q: String!, $login: String!) {
           }
         }
         comments(last: 30) { nodes { createdAt body author { login } } }
-        reviewThreads(last: 20) { nodes { comments(last: 10) { nodes { createdAt author { login } } } } }
+        reviewThreads(last: 20) { nodes { comments(last: 10) { nodes { createdAt body author { login } } } } }
       }
     }
   }
@@ -506,8 +506,8 @@ const newer = (a: string | undefined | null, b: string | null): boolean => !!a &
 // (#179), or null. New commits count after their latest submitted review,
 // so only a new review clears them; a reply counts after their latest review
 // or comment. A reply is another human's comment in a review thread they
-// wrote in, or a conversation comment that mentions them or follows one of
-// theirs. The user's own and bots' activity never raises.
+// wrote in, any comment (thread or conversation) that mentions them (#214),
+// or a conversation comment that follows one of theirs. The user's own and bots' activity never raises.
 // Commits are dated by the PR timeline (#210): a force push (rebase, amend)
 // by its event time; a plain commit by committedDate, since GitHub's
 // PullRequestCommit carries no push time (Commit.pushedDate is always null).
@@ -532,7 +532,7 @@ export function involvementFor(node: ReviewRequestNode, username: string, ignore
   const mention = new RegExp(`@(?:${handles.join('|')})(?![\\w-])`, 'i');
   const repliedInConversation = conversation.some(mine);
   const replies = [
-    ...threads.filter(t => t.some(mine)).flat(),
+    ...threads.flatMap(t => (t.some(mine) ? t : t.filter(c => mention.test(c.body ?? '')))),
     ...conversation.filter(c => repliedInConversation || mention.test(c.body ?? '')),
   ].filter(c => human(c.author?.login) && newer(c.createdAt, lastMine))
     .sort((a, b) => Date.parse(a.createdAt!) - Date.parse(b.createdAt!));
