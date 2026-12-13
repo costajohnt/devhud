@@ -646,6 +646,11 @@ export interface State {
   // Optional: absent in older state files, and the first refresh after that
   // seeds each live entry from its old `at` (updatedAt) instead of now.
   queueSeen?: Record<string, string>;
+  // Acks of Needs Attention entries no built-in ack path owns (#203), e.g. a
+  // newer AttentionSource's: QueueEntry.id -> entryFingerprint at ack time.
+  // The entry stays hidden while its source renders it the same way and
+  // comes back once the source changes it. Optional: absent in older files.
+  entryAcks?: Record<string, string>;
 }
 
 // --- Action / write-back results ---

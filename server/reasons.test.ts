@@ -1,8 +1,8 @@
-import { expect, test } from "vitest";
-import { JIRA_ONLY_REASONS, PR_ACK_REASONS, QUEUE_REASONS, REASONS, STATE_REASONS } from "./reasons.ts";
-import { buildQueue } from "./queue.ts";
-import { demoReviewRequests } from "./demo.ts";
-import type { ReviewRequest } from "./types.ts";
+import { test, expect } from 'vitest';
+import { REASONS, QUEUE_REASONS, STATE_REASONS, PR_ACK_REASONS, JIRA_ONLY_REASONS } from './reasons.ts';
+import { buildQueue } from './queue.ts';
+import { demoReviewRequests } from './demo.ts';
+import type { ReviewRequest } from './types.ts';
 
 // The rule table (#173) in the issue's order, and the lists derived from it:
 // a change here is a behavior change, not a cleanup.
