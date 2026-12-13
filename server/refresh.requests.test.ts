@@ -57,7 +57,7 @@ function fakeGithub() {
     const ok = (body: unknown) => Promise.resolve({ ok: true, status: 200, headers: { get: () => null }, json: () => Promise.resolve(body) });
     if (u.endsWith('/graphql')) {
       const q = String((JSON.parse(init?.body ?? '{}') as { variables?: { q?: string } }).variables?.q ?? '');
-      if (q.includes('review-requested:')) {
+      if (/review-requested:|reviewed-by:|involves:/.test(q)) {
         calls.push('graphql review-requests');
         return ok({ data: { search: { nodes: [] } } });
       }
@@ -78,8 +78,9 @@ function fakeGithub() {
 }
 
 const LINKED = REPOS.length * LINKED_PER_REPO;
-// One PR search per repo plus one review-request search per identity.
-const SEARCHES = REPOS.length + 1;
+// One PR search per repo plus three review searches per identity
+// (requested, reviewed-by, involves: #179).
+const SEARCHES = REPOS.length + 3;
 // PRs whose comments/reviews are fetched: linked plus open card-less.
 const ENRICHED = REPOS.length * (LINKED_PER_REPO + OPEN_UNLINKED_PER_REPO);
 

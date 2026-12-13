@@ -1,5 +1,5 @@
 import { test, expect, vi, afterEach } from 'vitest';
-import { fetchReviewRequests, requestedAtFor, resetGithubRateLimit } from './github.ts';
+import { fetchReviewRequests, involvementFor, requestedAtFor, resetGithubRateLimit } from './github.ts';
 import { buildQueue } from './queue.ts';
 import { buildSnapshot } from './refresh.ts';
 import { applyAction } from './actions.ts';
@@ -31,7 +31,11 @@ test('fetchReviewRequests sends one search per identity covering all its repos, 
     ] } } }) });
   }));
   const r = await fetchReviewRequests(config.github);
-  expect(queries).toEqual(['is:pr is:open draft:false review-requested:me repo:o/a repo:x/b sort:updated-desc']);
+  expect(queries).toEqual([
+    'is:pr is:open draft:false review-requested:me repo:o/a repo:x/b sort:updated-desc',
+    'is:pr is:open draft:false reviewed-by:me -author:me repo:o/a repo:x/b sort:updated-desc',
+    'is:pr is:open draft:false involves:me -author:me repo:o/a repo:x/b sort:updated-desc',
+  ]);
   expect(r).toEqual({ requests: [rr({ requestedAt: null })], errors: [], failedRepos: [] });
 });
 
@@ -95,10 +99,11 @@ test('two tokens for the same username each get their own search', async () => {
     return Promise.resolve({ ok: true, status: 200, headers: { get: () => null }, json: () => Promise.resolve({ data: { search: { nodes: [] } } }) });
   }));
   await fetchReviewRequests(cfg);
-  expect(seen).toEqual([
+  expect(seen.filter(s => s.includes('review-requested:'))).toEqual([
     'Bearer orgA is:pr is:open draft:false review-requested:me repo:o/a sort:updated-desc',
     'Bearer orgB is:pr is:open draft:false review-requested:me repo:x/b sort:updated-desc',
   ]);
+  expect(seen).toHaveLength(6);
 });
 
 // Review finding: last: 1 took the newest request to anyone, so adding a
@@ -109,4 +114,80 @@ test('requestedAt is the request to this user, else a team request, else unknown
   expect(requestedAtFor(node(ev('2026-07-01T00:00:00Z', { __typename: 'User', login: 'Me' }), ev('2026-07-04T00:00:00Z', { __typename: 'User', login: 'bob' })), 'me')).toBe('2026-07-01T00:00:00Z');
   expect(requestedAtFor(node(ev('2026-07-02T00:00:00Z', { __typename: 'Team' }), ev('2026-07-04T00:00:00Z', { __typename: 'User', login: 'bob' })), 'me')).toBe('2026-07-02T00:00:00Z');
   expect(requestedAtFor(node(ev('2026-07-04T00:00:00Z', { __typename: 'User', login: 'bob' })), 'me')).toBeNull();
+});
+
+// #179: PRs the user reviewed, commented on or was mentioned in.
+const T = (d: number) => `2026-07-${String(d).padStart(2, '0')}T00:00:00Z`;
+const c = (login: string, d: number, body = '') => ({ createdAt: T(d), body, author: { login } });
+const pr = (o: Partial<Parameters<typeof involvementFor>[0]> = {}) => ({
+  number: 9, url: 'https://gh/o/a/9', title: 'Add retries', updatedAt: T(20), author: { login: 'sam' }, repository: { nameWithOwner: 'o/a' },
+  reviews: { nodes: [{ submittedAt: T(5) }] },
+  commits: { nodes: [{ commit: { committedDate: T(1), author: { user: { login: 'sam' } } } }] },
+  comments: { nodes: [] }, reviewThreads: { nodes: [] }, ...o,
+});
+const head = (d: number, login = 'sam') => ({ commits: { nodes: [{ commit: { committedDate: T(d), author: { user: { login } } } }] } });
+
+test('involvementFor: new commits after the review raise until the user reviews again', () => {
+  expect(involvementFor(pr(head(7)), 'me')).toEqual({ reason: 'review_new_commits', at: T(7), actor: 'sam' });
+  expect(involvementFor(pr({ ...head(7), reviews: { nodes: [{ submittedAt: T(8) }] } }), 'Me')).toBeNull();
+  // Commits before the review, the user's own commits, a bot's, or no review yet: nothing.
+  expect(involvementFor(pr(), 'me')).toBeNull();
+  expect(involvementFor(pr(head(7, 'me')), 'me')).toBeNull();
+  expect(involvementFor(pr(head(7, 'renovate[bot]')), 'me')).toBeNull();
+  expect(involvementFor(pr({ ...head(7), reviews: { nodes: [] } }), 'me')).toBeNull();
+});
+
+test('involvementFor: a reply to the user raises until they review or comment again', () => {
+  const thread = (...cs: ReturnType<typeof c>[]) => ({ reviewThreads: { nodes: [{ comments: { nodes: cs } }] } });
+  // Inline thread: oldest reply after the user's comment, with who wrote it.
+  expect(involvementFor(pr(thread(c('me', 5), c('sam', 6), c('ann', 7))), 'me')).toEqual({ reason: 'review_reply', at: T(6), actor: 'sam' });
+  // The user answered: cleared.
+  expect(involvementFor(pr(thread(c('me', 5), c('sam', 6), c('me', 7))), 'me')).toBeNull();
+  // A thread the user never wrote in, and bots, do not count.
+  expect(involvementFor(pr(thread(c('ann', 5), c('sam', 6))), 'me')).toBeNull();
+  expect(involvementFor(pr(thread(c('me', 5), c('ci[bot]', 6))), 'me')).toBeNull();
+  // Conversation: a mention raises (not a longer login), as does any comment after one of theirs.
+  const convo = (...cs: ReturnType<typeof c>[]) => ({ comments: { nodes: cs }, reviews: { nodes: [] } });
+  expect(involvementFor(pr(convo(c('sam', 6, 'ping @me please'))), 'me')).toEqual({ reason: 'review_reply', at: T(6), actor: 'sam' });
+  expect(involvementFor(pr(convo(c('sam', 6, 'ping @me-too'), c('sam', 7, '@meg'))), 'me')).toBeNull();
+  expect(involvementFor(pr(convo(c('me', 5, 'lgtm?'), c('sam', 6, 'yes'))), 'me')).toEqual({ reason: 'review_reply', at: T(6), actor: 'sam' });
+  // A mention older than the user's latest review is already answered.
+  expect(involvementFor(pr({ comments: { nodes: [c('sam', 4, '@me')] } }), 'me')).toBeNull();
+});
+
+test('fetchReviewRequests adds involved PRs once, a request winning over a follow-up', async () => {
+  vi.stubGlobal('fetch', vi.fn((_url: string, init?: { body?: string }) => {
+    const { q, login } = JSON.parse(init!.body!).variables;
+    expect(login).toBe('me');
+    const nodes = q.includes('review-requested:') ? [pr({ number: 1, ...head(7) })]
+      : q.includes('reviewed-by:') ? [pr({ number: 1, ...head(7) }), pr({ number: 2, ...head(7) }), pr({ number: 3 })]
+      : [pr({ number: 2, ...head(7) }), pr({ number: 4, comments: { nodes: [c('ann', 9, 'cc @me')] } })];
+    return Promise.resolve({ ok: true, status: 200, headers: { get: () => null }, json: () => Promise.resolve({ data: { search: { nodes } } }) });
+  }));
+  const r = await fetchReviewRequests({ ...config.github, repos: ['a'] });
+  expect(r.requests.map(x => [x.number, x.reason, x.actor, x.at])).toEqual([
+    [1, undefined, undefined, undefined],
+    [2, 'review_new_commits', 'sam', T(7)],
+    [4, 'review_reply', 'ann', T(9)],
+  ]);
+});
+
+test('follow-ups become rank 3 PR entries titled by reason, and ack by PR ref until the PR changes', () => {
+  const q = buildQueue([], statuses, [
+    rr({ id: 'o/a#2', number: 2, reason: 'review_new_commits', actor: 'sam', at: T(7) }),
+    rr({ id: 'o/a#4', number: 4, reason: 'review_reply', actor: 'ann', at: T(1) }),
+  ]);
+  expect(q.map(e => [e.id, e.priority, e.actor, e.at, e.title])).toEqual([
+    ['o/a#4:review_reply', 3, 'ann', T(1), 'Reply to your comment: o/a#4 Add retries (ann)'],
+    ['o/a#2:review_new_commits', 3, 'sam', T(7), 'New commits since your review: o/a#2 Add retries (sam)'],
+  ]);
+
+  const state = emptyState();
+  const reply = rr({ reason: 'review_reply', actor: 'ann', at: T(1) });
+  state.snapshot = buildSnapshot({ cards: [], prs: [], state, config, errors: {}, reviewRequests: [reply] });
+  expect(applyAction({ state, config, type: 'ack', key: 'o/a#9', reason: 'review_reply' })).toEqual({ ok: true, jiraStatus: null });
+  expect(state.snapshot.needsAttention).toEqual([]);
+  expect(buildSnapshot({ cards: [], prs: [], state, config, errors: {}, reviewRequests: [reply] }).needsAttention).toEqual([]);
+  expect(buildSnapshot({ cards: [], prs: [], state, config, errors: {}, reviewRequests: [{ ...reply, updatedAt: T(30) }] }).needsAttention).toHaveLength(1);
+  expect(applyAction({ state, config, type: 'ack', key: 'P-1', reason: 'review_new_commits' })).toMatchObject({ status: 400 });
 });

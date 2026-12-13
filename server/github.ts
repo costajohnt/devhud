@@ -459,7 +459,9 @@ fragment Checks on StatusCheckRollup {
 
 interface PrSearchData { search?: { nodes?: (Partial<GqlPr> | null)[] | null } | null }
 
-const REVIEW_REQUEST_SEARCH = `query($q: String!) {
+// The user's latest submitted review, the head commit, and recent comments
+// ride along so involvementFor can tell what changed since (#179).
+const REVIEW_REQUEST_SEARCH = `query($q: String!, $login: String!) {
   search(query: $q, type: ISSUE, first: 50) {
     nodes {
       ... on PullRequest {
@@ -469,16 +471,62 @@ const REVIEW_REQUEST_SEARCH = `query($q: String!) {
         timelineItems(itemTypes: [REVIEW_REQUESTED_EVENT], last: 20) {
           nodes { ... on ReviewRequestedEvent { createdAt requestedReviewer { __typename ... on User { login } } } }
         }
+        reviews(author: $login, states: [APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED], last: 1) { nodes { submittedAt } }
+        commits(last: 1) { nodes { commit { committedDate author { user { login } } } } }
+        comments(last: 30) { nodes { createdAt body author { login } } }
+        reviewThreads(last: 20) { nodes { comments(last: 10) { nodes { createdAt author { login } } } } }
       }
     }
   }
 }`;
 
+interface GqlComment { createdAt?: string; body?: string; author?: { login?: string } | null }
 interface ReviewRequestNode {
   number?: number; url?: string; title?: string; updatedAt?: string;
   author?: { login?: string } | null;
   repository?: { nameWithOwner?: string } | null;
   timelineItems?: { nodes?: ({ createdAt?: string; requestedReviewer?: { __typename?: string; login?: string } | null } | null)[] | null } | null;
+  reviews?: { nodes?: ({ submittedAt?: string | null } | null)[] | null } | null;
+  commits?: { nodes?: ({ commit?: { committedDate?: string; author?: { user?: { login?: string } | null } | null } | null } | null)[] | null } | null;
+  comments?: { nodes?: (GqlComment | null)[] | null } | null;
+  reviewThreads?: { nodes?: ({ comments?: { nodes?: (GqlComment | null)[] | null } | null } | null)[] | null } | null;
+}
+
+const newer = (a: string | undefined | null, b: string | null): boolean => !!a && (!b || Date.parse(a) > Date.parse(b));
+
+// Why a PR the user reviewed, commented on or was mentioned in waits on them
+// (#179), or null. New commits count after their latest submitted review,
+// so only a new review clears them; a reply counts after their latest review
+// or comment. A reply is another human's comment in a review thread they
+// wrote in, or a conversation comment that mentions them or follows one of
+// theirs. The user's own and bots' activity never raises.
+// shortcut: committedDate, not push time, dates the head commit; a push of an
+// old local commit after the review is missed. Upgrade to timeline
+// HEAD_REF_FORCE_PUSHED / PULL_REQUEST_COMMIT events if that bites.
+export function involvementFor(node: ReviewRequestNode, username: string): { reason: 'review_new_commits' | 'review_reply'; at: string; actor: string } | null {
+  const me = username.toLowerCase();
+  const mine = (c: GqlComment | null | undefined) => c?.author?.login?.toLowerCase() === me;
+  const human = (login: string | undefined): login is string => !!login && login.toLowerCase() !== me && !isBotLogin(login);
+  const reviewedAt = node.reviews?.nodes?.at(-1)?.submittedAt ?? null;
+  const head = node.commits?.nodes?.at(-1)?.commit;
+  const headBy = head?.author?.user?.login;
+  if (reviewedAt && newer(head?.committedDate, reviewedAt) && (!headBy || human(headBy))) {
+    return { reason: 'review_new_commits', at: head!.committedDate!, actor: headBy ?? '' };
+  }
+  const threads = (node.reviewThreads?.nodes ?? []).map(t => (t?.comments?.nodes ?? []).filter((c): c is GqlComment => !!c));
+  const conversation = (node.comments?.nodes ?? []).filter((c): c is GqlComment => !!c);
+  const lastMine = [reviewedAt, ...[...threads.flat(), ...conversation].filter(mine).map(c => c.createdAt ?? null)]
+    .reduce<string | null>((a, b) => (newer(b, a) ? b : a), null);
+  // GitHub logins are letters, digits and hyphens: nothing to escape.
+  const mention = new RegExp(`@${username}(?![\\w-])`, 'i');
+  const repliedInConversation = conversation.some(mine);
+  const replies = [
+    ...threads.filter(t => t.some(mine)).flat(),
+    ...conversation.filter(c => repliedInConversation || mention.test(c.body ?? '')),
+  ].filter(c => human(c.author?.login) && newer(c.createdAt, lastMine))
+    .sort((a, b) => Date.parse(a.createdAt!) - Date.parse(b.createdAt!));
+  const first = replies[0];
+  return first ? { reason: 'review_reply', at: first.createdAt!, actor: first.author!.login! } : null;
 }
 
 // When this user's review was asked for: the newest request naming them,
@@ -521,16 +569,28 @@ export async function fetchReviewRequests(cfg: GithubConfig): Promise<{ requests
   const requests: ReviewRequest[] = [];
   for (const g of groups.values()) {
     try {
-      const q = `is:pr is:open draft:false review-requested:${g.username} ${g.repos.map(r => `repo:${r}`).join(' ')} sort:updated-desc`;
-      const data = await graphql<{ search?: { nodes?: (ReviewRequestNode | null)[] | null } | null }>(REVIEW_REQUEST_SEARCH, { q }, g.token);
-      for (const n of data.search?.nodes ?? []) {
-        if (!n || typeof n.number !== 'number' || !n.repository?.nameWithOwner) continue;
-        const repo = n.repository.nameWithOwner;
-        requests.push({
-          id: `${repo}#${n.number}`, repo, number: n.number, url: n.url ?? '', title: n.title ?? '',
-          author: n.author?.login ?? '', requestedAt: requestedAtFor(n, g.username),
-          updatedAt: n.updatedAt ?? '', dismissed: false,
-        });
+      // Requested first, so a PR in several searches keeps its request. Then
+      // others' PRs the user reviewed, and ones they commented on or were
+      // mentioned in (involves:), for #179's follow-ups.
+      const who = [`review-requested:${g.username}`, `reviewed-by:${g.username} -author:${g.username}`, `involves:${g.username} -author:${g.username}`];
+      const seen = new Set<string>();
+      for (const [i, w] of who.entries()) {
+        const q = `is:pr is:open draft:false ${w} ${g.repos.map(r => `repo:${r}`).join(' ')} sort:updated-desc`;
+        const data = await graphql<{ search?: { nodes?: (ReviewRequestNode | null)[] | null } | null }>(REVIEW_REQUEST_SEARCH, { q, login: g.username }, g.token);
+        for (const n of data.search?.nodes ?? []) {
+          if (!n || typeof n.number !== 'number' || !n.repository?.nameWithOwner) continue;
+          const repo = n.repository.nameWithOwner;
+          const id = `${repo}#${n.number}`;
+          if (seen.has(id)) continue;
+          const inv = i === 0 ? null : involvementFor(n, g.username);
+          if (i > 0 && !inv) continue;
+          seen.add(id);
+          requests.push({
+            id, repo, number: n.number, url: n.url ?? '', title: n.title ?? '',
+            author: n.author?.login ?? '', requestedAt: i === 0 ? requestedAtFor(n, g.username) : null,
+            updatedAt: n.updatedAt ?? '', dismissed: false, ...inv,
+          });
+        }
       }
     } catch (e) {
       errors.push(`review requests (${g.username}): ${(e as Error).message}`);
