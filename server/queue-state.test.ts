@@ -395,6 +395,15 @@ test('an authorless status change raises nothing', async () => {
   expect(cardState(state, 'P-1').statusEvent).toBeNull();
 });
 
+// #218: a move older than the card-state retention window is not news.
+test('a status change older than the retention window raises nothing', async () => {
+  const state = upgraded();
+  await detect(state, card({ status: 'In Test' }), []);
+  await detect(state, card(), [change()], Date.parse('2026-07-10T00:00:00Z') + 91 * 86_400_000);
+  expect(reasons(state)).toEqual([]);
+  expect(cardState(state, 'P-1').statusEvent).toBeNull();
+});
+
 test('changelog reads run at most 4 at a time', async () => {
   const state = upgraded();
   const cards = Array.from({ length: 9 }, (_, i) => card({ key: `P-${i + 1}` }));
@@ -405,7 +414,7 @@ test('changelog reads run at most 4 at a time', async () => {
     await new Promise(r => setTimeout(r, 5));
     running--;
     return [change()];
-  });
+  }, Date.parse('2026-07-20T00:00:00Z'));
   expect(peak).toBe(4);
   expect(cards.every(c => cardState(state, c.key).statusEvent?.qaRejected)).toBe(true);
 });
