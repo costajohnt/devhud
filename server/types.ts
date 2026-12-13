@@ -351,7 +351,17 @@ export interface ReviewRequest {
   updatedAt: string;
   // Dismissed from the queue until the PR changes again (State.prs).
   dismissed: boolean;
+  // Why a PR the user is not (or no longer) requested on is waiting (#179):
+  // commits after their review, or a reply to their comment. Absent for a
+  // plain review request (and in state from before #179). `at` and `actor`
+  // are the oldest such event and who made it.
+  reason?: ReviewReason;
+  at?: string;
+  actor?: string;
 }
+
+// The Needs Attention reasons of a PR under review (#179); ackable by PR ref.
+export type ReviewReason = 'review_requested' | 'review_new_commits' | 'review_reply';
 
 // One Needs Attention entry (server/queue.ts): a single pending thing, e.g.
 // CI failing or unread PR comments, from one AttentionSource. It need not

@@ -87,10 +87,10 @@ function applyActionToSnapshot({ state, type, key, reason }: {
   if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
     return { error: `key "${key}" is not allowed`, status: 400 };
   }
-  // A review request has no card: it is keyed by its PR ref and dismissed
-  // until the PR next changes (State.prs, applied in buildSnapshot).
-  if (type === 'ack' && reason === 'review_requested') {
-    if (!PR_REF_RE.test(key)) return { error: 'review_requested acks take a PR ref like owner/repo#123', status: 400 };
+  // A PR under review (#179) has no card: it is keyed by its PR ref and
+  // dismissed until the PR next changes (State.prs, applied in buildSnapshot).
+  if (type === 'ack' && (reason === 'review_requested' || reason === 'review_new_commits' || reason === 'review_reply')) {
+    if (!PR_REF_RE.test(key)) return { error: `${reason} acks take a PR ref like owner/repo#123`, status: 400 };
     const rr = state.snapshot?.reviewRequests?.find(r => r.id === key);
     if (!rr) return { ok: true, jiraStatus: null };
     rr.dismissed = true;

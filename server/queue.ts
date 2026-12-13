@@ -126,14 +126,21 @@ const unlinkedPrSource: AttentionSource = {
   }),
 };
 
-// Someone else's PR waiting on your review: no card, keyed by the PR ref.
+// Someone else's PR waiting on your review (#179): requested or
+// re-requested, new commits since your review, or a reply to your comment.
+// No card, keyed by the PR ref; all three rank with review_requested.
+const reviewTitle = { review_requested: 'Review requested', review_new_commits: 'New commits since your review', review_reply: 'Reply to your comment' };
 const reviewRequestSource: AttentionSource = {
   name: 'github-review',
-  entries: ({ reviewRequests }) => reviewRequests.filter(rr => !rr.dismissed).map(rr => ({
-    id: `${rr.id}:review_requested`, source: 'github', cardKey: null, actor: rr.author || null, kind: 'pr' as const, key: rr.id, summary: rr.title, reason: 'review_requested',
-    priority: REASONS.review_requested.priority as number, title: `Review requested: ${rr.id} ${rr.title}${rr.author ? ` (${rr.author})` : ''}`,
-    detail: null, url: rr.url, at: rr.requestedAt ?? rr.updatedAt,
-  })),
+  entries: ({ reviewRequests }) => reviewRequests.filter(rr => !rr.dismissed).map(rr => {
+    const reason = rr.reason ?? 'review_requested';
+    const actor = rr.actor ?? rr.author;
+    return {
+      id: `${rr.id}:${reason}`, source: 'github', cardKey: null, actor: actor || null, kind: 'pr' as const, key: rr.id, summary: rr.title, reason,
+      priority: REASONS.review_requested.priority as number, title: `${reviewTitle[reason]}: ${rr.id} ${rr.title}${actor ? ` (${actor})` : ''}`,
+      detail: null, url: rr.url, at: rr.at ?? rr.requestedAt ?? rr.updatedAt,
+    };
+  }),
 };
 
 // The tracker's in-flight cards: one entry per (card, attention reason).
