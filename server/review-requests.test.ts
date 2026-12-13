@@ -122,10 +122,12 @@ const c = (login: string, d: number, body = '') => ({ createdAt: T(d), body, aut
 const pr = (o: Partial<Parameters<typeof involvementFor>[0]> = {}) => ({
   number: 9, url: 'https://gh/o/a/9', title: 'Add retries', updatedAt: T(20), author: { login: 'sam' }, repository: { nameWithOwner: 'o/a' },
   reviews: { nodes: [{ submittedAt: T(5) }] },
-  commits: { nodes: [{ commit: { committedDate: T(1), author: { user: { login: 'sam' } } } }] },
+  pushes: { nodes: [{ commit: { committedDate: T(1), author: { user: { login: 'sam' } } } }] },
   comments: { nodes: [] }, reviewThreads: { nodes: [] }, ...o,
 });
-const head = (d: number, login = 'sam') => ({ commits: { nodes: [{ commit: { committedDate: T(d), author: { user: { login } } } }] } });
+const commit = (d: number, login = 'sam') => ({ commit: { committedDate: T(d), author: { user: { login } } } });
+const forcePush = (d: number, login = 'sam') => ({ createdAt: T(d), actor: { login } });
+const head = (d: number, login = 'sam') => ({ pushes: { nodes: [commit(d, login)] } });
 
 test('involvementFor: new commits after the review raise until the user reviews again', () => {
   expect(involvementFor(pr(head(7)), 'me')).toEqual({ reason: 'review_new_commits', at: T(7), actor: 'sam' });
@@ -135,6 +137,21 @@ test('involvementFor: new commits after the review raise until the user reviews 
   expect(involvementFor(pr(head(7, 'me')), 'me')).toBeNull();
   expect(involvementFor(pr(head(7, 'renovate[bot]')), 'me')).toBeNull();
   expect(involvementFor(pr({ ...head(7), reviews: { nodes: [] } }), 'me')).toBeNull();
+});
+
+// #210: a rebase after the review keeps old commit dates; the force push dates it.
+test('involvementFor: a force push after the review raises even with old commit dates', () => {
+  const pushes = (...nodes: (ReturnType<typeof commit> | ReturnType<typeof forcePush> | null)[]) => ({ pushes: { nodes } });
+  expect(involvementFor(pr(pushes(commit(1), commit(3), forcePush(7, 'ann'))), 'me')).toEqual({ reason: 'review_new_commits', at: T(7), actor: 'ann' });
+  // Newest of the events wins, whatever their order.
+  expect(involvementFor(pr(pushes(commit(8), forcePush(6))), 'me')).toEqual({ reason: 'review_new_commits', at: T(8), actor: 'sam' });
+  // A force push before the review, or by the user or a bot: nothing.
+  expect(involvementFor(pr(pushes(commit(1), forcePush(4))), 'me')).toBeNull();
+  expect(involvementFor(pr(pushes(commit(1), forcePush(7, 'Me'))), 'me')).toBeNull();
+  expect(involvementFor(pr(pushes(commit(1), forcePush(7, 'renovate[bot]'))), 'me')).toBeNull();
+  // A null node or an empty timeline: nothing.
+  expect(involvementFor(pr(pushes(null)), 'me')).toBeNull();
+  expect(involvementFor(pr({ pushes: null }), 'me')).toBeNull();
 });
 
 test('involvementFor: a reply to the user raises until they review or comment again', () => {
