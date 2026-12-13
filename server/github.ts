@@ -503,10 +503,11 @@ const newer = (a: string | undefined | null, b: string | null): boolean => !!a &
 // shortcut: committedDate, not push time, dates the head commit; a push of an
 // old local commit after the review is missed. Upgrade to timeline
 // HEAD_REF_FORCE_PUSHED / PULL_REQUEST_COMMIT events if that bites.
-export function involvementFor(node: ReviewRequestNode, username: string): { reason: 'review_new_commits' | 'review_reply'; at: string; actor: string } | null {
+export function involvementFor(node: ReviewRequestNode, username: string, ignoreAuthors: string[] = []): { reason: 'review_new_commits' | 'review_reply'; at: string; actor: string } | null {
   const me = username.toLowerCase();
   const mine = (c: GqlComment | null | undefined) => c?.author?.login?.toLowerCase() === me;
-  const human = (login: string | undefined): login is string => !!login && login.toLowerCase() !== me && !isBotLogin(login);
+  // Ignored authors (#209) count like bots: their replies and commits raise nothing.
+  const human = (login: string | undefined): login is string => !!login && login.toLowerCase() !== me && !isBotLogin(login) && !isIgnoredAuthor(login, ignoreAuthors);
   const reviewedAt = node.reviews?.nodes?.at(-1)?.submittedAt ?? null;
   const head = node.commits?.nodes?.at(-1)?.commit;
   const headBy = head?.author?.user?.login;
@@ -584,7 +585,7 @@ export async function fetchReviewRequests(cfg: GithubConfig, ignoreAuthors: stri
           if (seen.has(id)) continue;
           // Follow-ups on ignored authors' PRs raise nothing (#204); an explicit request still shows.
           if (i > 0 && isIgnoredAuthor(n.author?.login, ignoreAuthors)) continue;
-          const inv = i === 0 ? null : involvementFor(n, g.username);
+          const inv = i === 0 ? null : involvementFor(n, g.username, ignoreAuthors);
           if (i > 0 && !inv) continue;
           seen.add(id);
           requests.push({
