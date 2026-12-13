@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  # release.yml runs this whole workflow as a `needs:` gate, so a tag can't
+  # publish a commit that never passed it.
+  workflow_call:
+
+# Read-only token: CI only checks out and tests, it never writes back.
+permissions:
+  contents: read
+
+# A new push to a PR supersedes the run already in flight for it. Pushes to
+# master each get their own run (cancel only applies to pull_request events).
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        # 22.18 is the floor package.json's engines field claims (the first
+        # release with unflagged type stripping, which the whole repo runs
+        # on); testing only the newest release let that claim rot.
+        node-version: ['22.18', '26']
+        # devhud is macOS-first (launchd, `open`, chmod, realpath bin guard).
+        include:
+          - os: macos-latest
+            node-version: '26'
+    steps:
+      # SHA-pinned: release.yml runs this workflow as its publish gate.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            web/package-lock.json
+      - run: npm ci
+      - run: cd web && npm ci
+      - run: npm test
+      - run: npm run build
+      # The published package: build dist/, pack it, install the tarball
+      # into a scratch prefix and run the installed bins.
+      - run: npm run pack:check
