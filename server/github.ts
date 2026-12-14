@@ -472,10 +472,11 @@ const REVIEW_REQUEST_SEARCH = `query($q: String!, $login: String!) {
           nodes { ... on ReviewRequestedEvent { createdAt requestedReviewer { __typename ... on User { login } } } }
         }
         reviews(author: $login, states: [APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED], last: 1) { nodes { submittedAt } }
-        pushes: timelineItems(itemTypes: [PULL_REQUEST_COMMIT, HEAD_REF_FORCE_PUSHED_EVENT], last: 10) {
+        pushes: timelineItems(itemTypes: [PULL_REQUEST_COMMIT, HEAD_REF_FORCE_PUSHED_EVENT, PULL_REQUEST_REVIEW], last: 20) {
           nodes {
             ... on PullRequestCommit { commit { committedDate author { user { login } } } }
             ... on HeadRefForcePushedEvent { createdAt actor { login } }
+            ... on PullRequestReview { submittedAt author { login } }
           }
         }
         comments(last: 30) { nodes { createdAt body author { login } } }
@@ -495,6 +496,7 @@ interface ReviewRequestNode {
   pushes?: { nodes?: ({
     commit?: { committedDate?: string; author?: { user?: { login?: string } | null } | null } | null;
     createdAt?: string; actor?: { login?: string } | null;
+    submittedAt?: string | null; author?: { login?: string } | null;
   } | null)[] | null } | null;
   comments?: { nodes?: (GqlComment | null)[] | null } | null;
   reviewThreads?: { nodes?: ({ comments?: { nodes?: (GqlComment | null)[] | null } | null } | null)[] | null } | null;
@@ -509,8 +511,10 @@ const newer = (a: string | undefined | null, b: string | null): boolean => !!a &
 // wrote in, any comment (thread or conversation) that mentions them (#214),
 // or a conversation comment that follows one of theirs. The user's own and bots' activity never raises.
 // Commits are dated by the PR timeline (#210): a force push (rebase, amend)
-// by its event time; a plain commit by committedDate, since GitHub's
-// PullRequestCommit carries no push time (Commit.pushedDate is always null).
+// by its event time; a plain commit by committedDate when that is after the
+// review time, or by its position in the combined timeline (which includes
+// PULL_REQUEST_REVIEW events) when committedDate predates the review — this
+// catches rebased commits pushed after the review.
 // teams are the user's "org/slug" names; an @org/slug mention counts like @username (#213).
 export function involvementFor(node: ReviewRequestNode, username: string, ignoreAuthors: string[] = [], teams: string[] = []): { reason: 'review_new_commits' | 'review_reply'; at: string; actor: string } | null {
   const me = username.toLowerCase();
@@ -518,10 +522,32 @@ export function involvementFor(node: ReviewRequestNode, username: string, ignore
   // Ignored authors (#209) count like bots: their replies and commits raise nothing.
   const human = (login: string | undefined): login is string => !!login && login.toLowerCase() !== me && !isBotLogin(login) && !isIgnoredAuthor(login, ignoreAuthors);
   const reviewedAt = node.reviews?.nodes?.at(-1)?.submittedAt ?? null;
-  const push = (node.pushes?.nodes ?? [])
-    .map(p => p?.createdAt ? { at: p.createdAt, by: p.actor?.login } : { at: p?.commit?.committedDate, by: p?.commit?.author?.user?.login })
+  // Find the user's last review position in the combined push timeline,
+  // which includes PULL_REQUEST_REVIEW events for ordering (#210).
+  const pushNodes = node.pushes?.nodes ?? [];
+  let lastReviewPos = -1;
+  for (let i = 0; i < pushNodes.length; i++) {
+    const item = pushNodes[i];
+    if (item?.submittedAt != null && item?.author?.login?.toLowerCase() === me) lastReviewPos = i;
+  }
+  const push = pushNodes
+    .flatMap((p, idx) => {
+      if (!p) return [];
+      if (p.createdAt != null) {
+        // HeadRefForcePushedEvent: has event time; only new if after the review by time.
+        return newer(p.createdAt, reviewedAt) ? [{ at: p.createdAt, by: p.actor?.login }] : [];
+      }
+      if (p.commit != null) {
+        // PullRequestCommit: new if its committedDate is after the review time OR it
+        // appears after the user's last review event in the combined timeline (#210).
+        const afterByTime = newer(p.commit.committedDate, reviewedAt);
+        const afterByPos = lastReviewPos >= 0 && idx > lastReviewPos;
+        if (afterByTime || afterByPos) return [{ at: p.commit.committedDate, by: p.commit.author?.user?.login }];
+      }
+      return [];
+    })
     .reduce<{ at?: string; by?: string } | null>((a, b) => (newer(b.at, a?.at ?? null) ? b : a), null);
-  if (reviewedAt && push && newer(push.at, reviewedAt) && (!push.by || human(push.by))) {
+  if (reviewedAt && push && (!push.by || human(push.by))) {
     return { reason: 'review_new_commits', at: push.at!, actor: push.by ?? '' };
   }
   const threads = (node.reviewThreads?.nodes ?? []).map(t => (t?.comments?.nodes ?? []).filter((c): c is GqlComment => !!c));

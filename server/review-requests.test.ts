@@ -156,6 +156,21 @@ test('involvementFor: a force push after the review raises even with old commit 
   expect(involvementFor(pr({ pushes: null }), 'me')).toBeNull();
 });
 
+// #210 fix: a plain commit pushed after the review (by timeline position) but
+// with committedDate before the review must still raise.
+test('involvementFor: a commit with committedDate before the review raises when pushed after (timeline position)', () => {
+  const reviewEvent = (d: number, login = 'me') => ({ submittedAt: T(d), author: { login } });
+  const pushes = (...nodes: (ReturnType<typeof commit> | ReturnType<typeof forcePush> | ReturnType<typeof reviewEvent> | null)[]) => ({ pushes: { nodes } });
+  // Review appears first in the timeline, then the commit with old date — it was pushed after the review.
+  expect(involvementFor(pr(pushes(reviewEvent(5), commit(1))), 'me')).toEqual({ reason: 'review_new_commits', at: T(1), actor: 'sam' });
+  // Commit appears before the review in the timeline — not new.
+  expect(involvementFor(pr(pushes(commit(1), reviewEvent(5))), 'me')).toBeNull();
+  // The user reviewed again after the commit — not new.
+  expect(involvementFor(pr(pushes(reviewEvent(5), commit(1), reviewEvent(8))), 'me')).toBeNull();
+  // Another reviewer's review event does not count as the user's review.
+  expect(involvementFor(pr(pushes(reviewEvent(5, 'ann'), commit(1))), 'me')).toBeNull();
+});
+
 test('involvementFor: a reply to the user raises until they review or comment again', () => {
   const thread = (...cs: ReturnType<typeof c>[]) => ({ reviewThreads: { nodes: [{ comments: { nodes: cs } }] } });
   // Inline thread: oldest reply after the user's comment, with who wrote it.
