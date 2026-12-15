@@ -165,3 +165,20 @@ test('fetchFiledCards with a stamped previous list queries only the delta and me
   const filed = await fetchFiledCards({ ...cfg, email: 'a@b.c', apiToken: 't' }, previous);
   expect(filed.map(f => [f.key, f.jiraStatus])).toEqual([['PROJ-3', 'To Do'], ['PROJ-2', 'To Do'], ['OTHER-1', 'Done']]);
 });
+
+test('fetchJiraCards leaves Epics off the board by default; excludeIssueTypes overrides, [] disables (#222)', async () => {
+  const issue = (key: string, type: string) => ({ key, fields: { summary: 'S', status: { name: 'In Progress' }, issuetype: { name: type }, created: '2026-07-01T00:00:00.000+0000', updated: '2026-07-01T00:00:00.000+0000', description: null, comment: { total: 0, comments: [] } } });
+  const fetchMock = vi.fn((url: string | URL) => {
+    const u = String(url);
+    if (!u.startsWith('https://x.atlassian.net/rest/api/3/search/jql?')) throw new Error(`unexpected URL ${u}`);
+    // Filtered client-side: a JQL issuetype name the site lacks is a 400.
+    expect(new URL(u).searchParams.get('jql')).not.toContain('issuetype');
+    expect(new URL(u).searchParams.get('fields')).toContain('issuetype');
+    return Promise.resolve({ ok: true, json: () => Promise.resolve({ issues: [issue('PROJ-1', 'Story'), issue('PROJ-2', 'Epic'), issue('PROJ-3', 'Sub Task')] }) });
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  const full = { ...cfg, email: 'a@b.c', apiToken: 't' };
+  expect((await fetchJiraCards(full)).map(c => c.key)).toEqual(['PROJ-1', 'PROJ-3']);
+  expect((await fetchJiraCards({ ...full, excludeIssueTypes: ['epic', ' sub task '] })).map(c => c.key)).toEqual(['PROJ-1']);
+  expect((await fetchJiraCards({ ...full, excludeIssueTypes: [] })).map(c => c.key)).toEqual(['PROJ-1', 'PROJ-2', 'PROJ-3']);
+});

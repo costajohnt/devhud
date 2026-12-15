@@ -54,6 +54,9 @@ export interface JiraConfig {
   // (sameStatus); statuses not listed follow, alphabetically. Optional:
   // DEFAULT_STATUS_ORDER in classify.ts applies when absent.
   statusOrder?: string[];
+  // Issue types kept off the board (#222): containers like Epics are
+  // discussion, not work. Absent = DEFAULT_EXCLUDED_ISSUE_TYPES; [] = none.
+  excludeIssueTypes?: string[];
 }
 
 // One GitHub credential set, covering a specific list of fully-qualified repos
@@ -511,6 +514,10 @@ export interface CardState {
   // in In Progress means QA rejected it, not that it was never moved (H1).
   // Optional: absent in pre-existing state files.
   reachedTestAt?: string | null;
+  // Data horizon of the last refresh that saw the linked PR open (#223). Once
+  // it merges or closes, comments up to here count as seen: the board showed
+  // them while it was open. Optional: absent in older state files.
+  prOpenAt?: string | null;
   // Last refresh whose Jira fetch returned this card; entries unseen for
   // CARD_STATE_RETENTION_DAYS are pruned (refresh.ts). Optional: absent in
   // older state files, stamped on the next refresh.
@@ -658,7 +665,9 @@ export interface State {
 export type ActionResult =
   // jiraStatus: the acked card's Jira status (its board group), or null when it
   // is not on the board or the key is a PR ref.
-  | { ok: true; jiraStatus: string | null }
+  // applied: false when the ack changed nothing (no matching entry on the
+  // server's board), so callers can say so instead of reporting success (#222).
+  | { ok: true; jiraStatus: string | null; applied?: boolean }
   | { error: string; status?: number };
 
 export interface WriteGateResult {

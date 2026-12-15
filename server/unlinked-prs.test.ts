@@ -59,8 +59,8 @@ test('acking a card-less PR entry dismisses just that reason and survives the ne
 test('a reason the PR does not show, or an unknown PR, records nothing', () => {
   const state = upgraded();
   build(state, [pr({ ciStatus: 'passing', reviewState: 'none', comments: [] })]);
-  expect(applyAction({ state, config, type: 'ack', key: 'o/r#4', reason: 'ci_failing' })).toEqual({ ok: true, jiraStatus: null });
-  expect(applyAction({ state, config, type: 'ack', key: 'o/r#99', reason: 'ci_failing' })).toEqual({ ok: true, jiraStatus: null });
+  expect(applyAction({ state, config, type: 'ack', key: 'o/r#4', reason: 'ci_failing' })).toEqual({ ok: true, jiraStatus: null, applied: false });
+  expect(applyAction({ state, config, type: 'ack', key: 'o/r#99', reason: 'ci_failing' })).toEqual({ ok: true, jiraStatus: null, applied: false });
   expect(state.ownPrs!['o/r#4']!.acks ?? null).toBeNull();
   expect(state.ownPrs!['o/r#99']).toBeUndefined();
 });

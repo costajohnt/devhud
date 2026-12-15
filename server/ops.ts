@@ -86,7 +86,8 @@ export async function opRefresh(ctx: OpCtx): Promise<Snapshot | OpError> {
 
 // jiraStatus is absent (not null) when a pre-#171 server answered: it
 // reports the card's bucket instead, and the ack still happened.
-export interface OpActionResult { ok: true; jiraStatus?: string | null; }
+// applied: false when the ack changed nothing (see ActionResult).
+export interface OpActionResult { ok: true; jiraStatus?: string | null; applied?: boolean; }
 
 export async function opAction(ctx: OpCtx, { type, key, reason }: {
   type: string; key: string; reason?: string;
@@ -103,9 +104,10 @@ export async function opAction(ctx: OpCtx, { type, key, reason }: {
     }
     // /api/action's own response already carries the card's status — no
     // need for a second round-trip to /api/data just to look it up.
-    const j = await res.json().catch(() => ({})) as { jiraStatus?: string | null; error?: string };
+    const j = await res.json().catch(() => ({})) as { jiraStatus?: string | null; applied?: boolean; error?: string };
     if (!res.ok) return { error: j.error ?? `HTTP ${res.status}` };
-    return 'jiraStatus' in j ? { ok: true, jiraStatus: j.jiraStatus ?? null } : { ok: true };
+    const applied = j.applied === false ? { applied: false } : {};
+    return 'jiraStatus' in j ? { ok: true, jiraStatus: j.jiraStatus ?? null, ...applied } : { ok: true, ...applied };
   }
   const blockingPid = serverAppearsRunning(ctx.statePath);
   if (blockingPid) return { error: splitBrainError(blockingPid) };
@@ -118,7 +120,7 @@ export async function opAction(ctx: OpCtx, { type, key, reason }: {
   } catch (e) {
     return { error: (e as Error).message };
   }
-  return { ok: true, jiraStatus: r.jiraStatus };
+  return { ok: true, jiraStatus: r.jiraStatus, ...(r.applied === false ? { applied: false } : {}) };
 }
 
 // Write-back (transition): the write call itself is a network call to Jira
