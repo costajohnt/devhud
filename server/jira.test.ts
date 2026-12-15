@@ -165,3 +165,9 @@ test('fetchFiledCards with a stamped previous list queries only the delta and me
   const filed = await fetchFiledCards({ ...cfg, email: 'a@b.c', apiToken: 't' }, previous);
   expect(filed.map(f => [f.key, f.jiraStatus])).toEqual([['PROJ-3', 'To Do'], ['PROJ-2', 'To Do'], ['OTHER-1', 'Done']]);
 });
+
+test('buildJql leaves Epics off the board by default; excludeIssueTypes overrides, [] disables (#222)', () => {
+  expect(buildJql(cfg)).toContain('AND issuetype not in ("Epic")');
+  expect(buildJql({ ...cfg, excludeIssueTypes: ['Epic', 'Sub Task'] })).toContain('AND issuetype not in ("Epic", "Sub Task")');
+  expect(buildJql({ ...cfg, excludeIssueTypes: [] })).not.toContain('issuetype');
+});

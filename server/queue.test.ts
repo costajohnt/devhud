@@ -141,8 +141,8 @@ test('same rank and age: table order breaks the tie (PR comments before Jira com
 // board) used to record it in ackedReasons, pre-muting the next real one.
 test('per-reason ack of an absent reason or off-board card records nothing', () => {
   const state = stateWith(item({ attention: ['new_pr_comments'], newComments: [{ source: 'github', author: 'a', body: 'x', createdAt: '2026-07-02T00:00:00Z' }] }));
-  expect(applyAction({ state, config, type: 'ack', key: 'P-1', reason: 'ci_failing' })).toEqual({ ok: true, jiraStatus: 'In Progress' });
-  expect(applyAction({ state, config, type: 'ack', key: 'P-9', reason: 'ci_failing' })).toEqual({ ok: true, jiraStatus: null });
+  expect(applyAction({ state, config, type: 'ack', key: 'P-1', reason: 'ci_failing' })).toEqual({ ok: true, jiraStatus: 'In Progress', applied: false });
+  expect(applyAction({ state, config, type: 'ack', key: 'P-9', reason: 'ci_failing' })).toEqual({ ok: true, jiraStatus: null, applied: false });
   expect(cardState(state, 'P-1').acks ?? null).toBeNull();
   expect(cardState(state, 'P-9').acks ?? null).toBeNull();
   expect(cardState(state, 'P-1').lastSeenPr).toBeNull();

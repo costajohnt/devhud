@@ -127,7 +127,7 @@ function applyActionToSnapshot({ state, type, key, reason }: {
     } else {
       ps.acks = ackReasons(ps.acks, [reason], u.events, dataHorizon(state));
     }
-    u.attention = u.attention.filter(r => r !== reason);
+    u.attention = (u.attention ?? []).filter(r => r !== reason);
     return { ok: true, jiraStatus: null };
   }
   // Everything else is validated before cardState() too: it creates a

@@ -426,3 +426,12 @@ test('status and ack against a pre-groups server: no crash, ack still reported',
     fetchSpy.mockRestore();
   }
 });
+
+test('a per-reason ack that changes nothing says so instead of "acknowledged" (#222)', async () => {
+  const statePath = tempStatePath();
+  const { code, out } = await run(['ack', 'GHOST-1', 'ci_failing'], { config, statePath, viaServer: false });
+  expect(code).toBe(0);
+  expect(out).toBe('GHOST-1: nothing to acknowledge for ci_failing; refresh and check `devhud attention`');
+  const json = await run(['ack', 'GHOST-1', 'ci_failing', '--json'], { config, statePath, viaServer: false });
+  expect(JSON.parse(json.out)).toEqual({ ok: true, key: 'GHOST-1', jiraStatus: null, applied: false });
+});

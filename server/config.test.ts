@@ -490,3 +490,16 @@ test('autoTransitionStarted: off by default, true passes, anything but a boolean
   expect(load('string', 'false')).toThrow(/invalid "autoTransitionStarted" \("false"\); must be true or false/);
   expect(load('number', 1)).toThrow(/invalid "autoTransitionStarted"/);
 });
+
+test('jira.excludeIssueTypes passes through when a list of names, and is rejected otherwise (#222)', () => {
+  const jira = { baseUrl: 'https://x.atlassian.net', email: 'a@b.c', apiToken: 't', projectKey: 'PROJ', accountId: 'id' };
+  const github = { org: 'o', repos: ['r'], username: 'u' };
+  const ok = join(dir, 'types-ok.json');
+  writeFileSync(ok, JSON.stringify({ jira: { ...jira, excludeIssueTypes: [] }, github }));
+  expect(loadConfig(ok).jira.excludeIssueTypes).toEqual([]);
+  for (const [i, bad] of ['Epic', [1], ['  '], ['Ep"ic'], ['a\\b']].entries()) {
+    const p = join(dir, `types-bad-${i}.json`);
+    writeFileSync(p, JSON.stringify({ jira: { ...jira, excludeIssueTypes: bad }, github }));
+    expect(() => loadConfig(p)).toThrow(/invalid "jira.excludeIssueTypes"/);
+  }
+});

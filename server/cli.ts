@@ -234,7 +234,7 @@ export async function run(argv: string[], { config, statePath, configPath, probe
     const result = await opAction(ctx, { type: cmd, key, reason });
 
     if (values.json) {
-      const out = JSON.stringify('error' in result ? { ok: false, key, error: result.error } : { ok: true, key, jiraStatus: result.jiraStatus, applied: result.applied !== false });
+      const out = JSON.stringify('error' in result ? { ok: false, key, error: result.error } : { ok: true, key, jiraStatus: result.jiraStatus, ...(result.applied === false ? { applied: false } : {}) });
       return { code: 'error' in result ? 1 : 0, out, err };
     }
     if ('error' in result) return { code: 1, out: '', err: [err, `Error: ${result.error}`].join('\n') };
