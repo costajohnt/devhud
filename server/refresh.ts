@@ -168,7 +168,7 @@ export function buildSnapshot({ cards, prs, state, config, errors, degradedPrRep
   state.ownPrs ??= {};
   const nowIso = new Date().toISOString();
 
-  const board = classifyCards({ cards, linked, state, config, degraded });
+  const board = classifyCards({ cards, linked, state, config, degraded, dataAsOf });
   const doneLedger = mergeDoneLedger(state, board.doneCards, board.notDone);
   const unlinkedPrs = buildUnlinkedPrs({ prs, linked, state, config, degraded, initialSeen: firstOwnPrs ? nowIso : null });
 
@@ -224,8 +224,8 @@ export function buildSnapshot({ cards, prs, state, config, errors, degradedPrRep
 // board as-is (Blocked, or To Do with no PR), or onto the board through
 // classifyCard, syncing each card's seen horizon and PR acks with
 // state.ownPrs on the way.
-function classifyCards({ cards, linked, state, config, degraded }: {
-  cards: Card[]; linked: Map<string, Pr>; state: State; config: Config; degraded: Degraded;
+function classifyCards({ cards, linked, state, config, degraded, dataAsOf }: {
+  cards: Card[]; linked: Map<string, Pr>; state: State; config: Config; degraded: Degraded; dataAsOf: string;
 }) {
   const { statuses } = config.jira;
   const username = config.github.username;
@@ -326,6 +326,7 @@ function classifyCards({ cards, linked, state, config, degraded }: {
       || (degraded !== null && (pr ? degraded.has(pr.repo) : degraded.size > 0));
     const autoTransition = pr && config.autoTransitionMerged ? state.autoTransitioned?.[autoTransitionId(card.key, pr)] : undefined;
     const result = classifyCard({ card, pr, cs, statuses, username, usernames, ignoreAuthors, prDegraded, postedCommentIds: state.postedCommentIds ?? [], autoTransition, autoStart });
+    if (pr?.state === 'open') cs.prOpenAt = dataAsOf;
     if (prRef && pr?.state === 'open') {
       const acks = Object.entries(cs.acks ?? {}).filter(([r]) => PR_ACK_REASONS.includes(r));
       ownPrs[prRef] = { lastSeenPr: cs.lastSeenPr, acks: acks.length ? Object.fromEntries(acks) : null };

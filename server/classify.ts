@@ -54,7 +54,7 @@ const newestComment = (cs: NewComment[]): AttentionEvent => {
 
 // The reasons a PR alone produces, card or no card. classifyCard and the
 // card-less PRs in buildSnapshot both use this, so the two can't drift.
-export function prAttention(pr: Pr, lastSeenPr: string | null | undefined, selfNames: Set<string>, ignoreAuthors: string[]): { attention: string[]; events: Events; newComments: NewComment[] } {
+export function prAttention(pr: Pr, lastSeenPr: string | null | undefined, selfNames: Set<string>, ignoreAuthors: string[], openSeenAt?: string | null): { attention: string[]; events: Events; newComments: NewComment[] } {
   const attention: string[] = [];
   const events: Events = {};
   const raise = (reason: string, e: AttentionEvent) => { attention.push(reason); events[reason] = e; };
@@ -71,10 +71,13 @@ export function prAttention(pr: Pr, lastSeenPr: string | null | undefined, selfN
   const review = { id: pr.reviewedAt ? `${pr.reviewedBy ?? ''}@${pr.reviewedAt}` : '', at: pr.reviewedAt ?? null, actor: pr.reviewedBy ?? null };
   if (pr.state === 'open' && pr.reviewState === 'changes_requested') raise('changes_requested', review);
   if (pr.state === 'open' && !pr.isDraft && pr.reviewState === 'approved' && pr.ciStatus === 'passing') raise('ready_to_merge', review);
-  // A merged or closed PR's earlier comments are settled (#223): only a
-  // comment after the merge or close is news.
+  // A merged or closed PR's earlier comments are settled (#223), but only
+  // those the board could have shown: up to the last refresh that saw it open
+  // (openSeenAt), else up to the merge or close. A comment that landed just
+  // before a merge, inside one refresh interval, still raises.
   const endedAt = pr.state === 'open' ? null : pr.mergedAt ?? pr.closedAt;
-  const seen = endedAt && after(endedAt, lastSeenPr) ? endedAt : lastSeenPr;
+  const settled = endedAt && openSeenAt && after(endedAt, openSeenAt) ? openSeenAt : endedAt;
+  const seen = settled && after(settled, lastSeenPr) ? settled : lastSeenPr;
   const newComments = (pr.comments ?? [])
     .filter(c => !selfNames.has(c.author.toLowerCase()) && !c.isBot && !isBotLogin(c.author) && !isIgnoredAuthor(c.author, ignoreAuthors) && after(c.createdAt, seen))
     .map(githubNewComment);
@@ -212,7 +215,7 @@ export function classifyCard({ card, pr, cs, statuses, username, usernames, igno
   const selfNames = new Set((usernames ?? [username]).map(u => u.toLowerCase()));
 
   if (pr) {
-    const p = prAttention(pr, cs.lastSeenPr, selfNames, ignoreAuthors);
+    const p = prAttention(pr, cs.lastSeenPr, selfNames, ignoreAuthors, cs.prOpenAt);
     attention.push(...p.attention);
     Object.assign(events, p.events);
     newComments.push(...p.newComments);

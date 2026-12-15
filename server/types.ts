@@ -514,6 +514,10 @@ export interface CardState {
   // in In Progress means QA rejected it, not that it was never moved (H1).
   // Optional: absent in pre-existing state files.
   reachedTestAt?: string | null;
+  // Data horizon of the last refresh that saw the linked PR open (#223). Once
+  // it merges or closes, comments up to here count as seen: the board showed
+  // them while it was open. Optional: absent in older state files.
+  prOpenAt?: string | null;
   // Last refresh whose Jira fetch returned this card; entries unseen for
   // CARD_STATE_RETENTION_DAYS are pruned (refresh.ts). Optional: absent in
   // older state files, stamped on the next refresh.

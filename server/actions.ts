@@ -117,9 +117,7 @@ function applyActionToSnapshot({ state, type, key, reason }: {
   // likewise only for a reason the PR currently shows.
   if (type === 'ack' && typeof reason === 'string' && PR_REF_RE.test(key)) {
     const u = state.snapshot?.unlinkedPrs?.find(p => `${p.repo}#${p.number}` === key);
-    // Comments may be marked seen even when the entry is not showing (a stale
-    // tab, #222): newer comments still land after the watermark.
-    if (!u || (reason !== 'new_pr_comments' && !u.attention?.includes(reason))) return { ok: true, jiraStatus: null, applied: false };
+    if (!u?.attention?.includes(reason)) return { ok: true, jiraStatus: null, applied: false };
     const ps = ((state.ownPrs ??= {})[key] ??= { lastSeenPr: null });
     if (reason === 'new_pr_comments') {
       ps.lastSeenPr = seenThrough(dataHorizon(state), ps.lastSeenPr, u.newComments ?? [], 'github');
@@ -127,7 +125,7 @@ function applyActionToSnapshot({ state, type, key, reason }: {
     } else {
       ps.acks = ackReasons(ps.acks, [reason], u.events, dataHorizon(state));
     }
-    u.attention = (u.attention ?? []).filter(r => r !== reason);
+    u.attention = u.attention.filter(r => r !== reason);
     return { ok: true, jiraStatus: null };
   }
   // Everything else is validated before cardState() too: it creates a
@@ -152,11 +150,9 @@ function applyActionToSnapshot({ state, type, key, reason }: {
     // ack for a reason not currently on the card would pre-mute it: the next
     // real CI failure would arrive already acked (classifyCard keeps acks
     // whose reason is true) and never surface.
-    // Comment reasons are the exception (#222): advancing a watermark to the
-    // data horizon cannot hide a comment that arrives later, and the UI's
-    // view of the card may be ahead of or behind the server's.
-    const comment = reason === 'new_pr_comments' || reason === 'new_jira_comments';
-    if (!item || (!comment && !item.attention.includes(reason))) return { ok: true, jiraStatus: item?.jiraStatus ?? null, applied: false };
+    // A no-op says so (applied: false, #222) so a stale tab's Done is not
+    // reported as done.
+    if (!item?.attention.includes(reason)) return { ok: true, jiraStatus: item?.jiraStatus ?? null, applied: false };
     if (reason === 'new_pr_comments') cs.lastSeenPr = seenThrough(horizon, cs.lastSeenPr, item.newComments, 'github');
     else if (reason === 'new_jira_comments') cs.lastSeenJira = seenThrough(horizon, cs.lastSeenJira, item.newComments, 'jira');
     else cs.acks = ackReasons(cs.acks, [reason], item.events, horizon);

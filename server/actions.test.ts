@@ -148,23 +148,14 @@ test('applyAction validates type, key format and reason before creating any stat
   expect(Object.keys(state.cards)).toEqual([]);
 });
 
-// #222: a Done from a tab whose board differs from the server's must not
-// report success while changing nothing.
-test('a comment-reason ack advances the watermark even when the server snapshot does not list the reason', () => {
+// #222: a Done from a tab whose board differs from the server's must say it
+// changed nothing instead of reporting success.
+test('an ack the server snapshot does not show reports applied: false and records nothing', () => {
   const state = stateWithItem();
-  expect(p1(state).attention).not.toContain('new_jira_comments');
-  const r = applyAction({ state, config, type: 'ack', key: 'P-1', reason: 'new_jira_comments' });
-  expect(r).toEqual({ ok: true, jiraStatus: 'In Progress' });
-  expect(cardState(state, 'P-1').lastSeenJira).toBe('2026-07-01T00:00:00Z');
-  // The other source's watermark and the card's state reasons are untouched.
-  expect(cardState(state, 'P-1').lastSeenPr).toBeNull();
-  expect(p1(state).attention).toEqual(['ci_failing']);
-});
-
-test('a state-reason ack the card does not show, or an off-board card, reports applied: false', () => {
-  const state = stateWithItem();
+  expect(applyAction({ state, config, type: 'ack', key: 'P-1', reason: 'new_jira_comments' })).toEqual({ ok: true, jiraStatus: 'In Progress', applied: false });
   expect(applyAction({ state, config, type: 'ack', key: 'P-1', reason: 'changes_requested' })).toEqual({ ok: true, jiraStatus: 'In Progress', applied: false });
   expect(applyAction({ state, config, type: 'ack', key: 'P-9', reason: 'new_jira_comments' })).toEqual({ ok: true, jiraStatus: null, applied: false });
+  expect(cardState(state, 'P-1').lastSeenJira).toBeNull();
   expect(cardState(state, 'P-1').acks ?? null).toBeNull();
-  expect(cardState(state, 'P-9').lastSeenJira).toBeNull();
+  expect(p1(state).attention).toEqual(['ci_failing']);
 });

@@ -103,7 +103,9 @@ server.registerTool(
       'Acknowledges a card\'s attention flags (new comments, CI failing, etc): marks its comments seen ' +
       'and mutes its other reasons until a newer event. Use this after reviewing a card ' +
       'and there is nothing further to do right now. Pass `reason` ' +
-      '(from a `needs_attention` entry) to dismiss only that one entry and leave the card\'s others.',
+      '(from a `needs_attention` entry) to dismiss only that one entry and leave the card\'s others. ' +
+      '`applied: false` in the result means nothing was dismissed (the entry is not on the current board): ' +
+      'call `refresh` and re-read `needs_attention` before retrying.',
     inputSchema: {
       key: z.string().describe('Jira issue key, e.g. "PROJ-123", or for a kind "pr" Needs Attention entry the PR ref, e.g. "acme/api#12" (a PR ref always needs `reason`)'),
       reason: z.string().optional().describe('Optional Needs Attention entry reason to dismiss, e.g. "new_pr_comments"'),

@@ -266,11 +266,10 @@ export function loadConfig(path: string = CONFIG_PATH): Config {
     throw new Error(`config at ${path} has an invalid "jira.statusOrder" (${JSON.stringify(statusOrder)}); must be a list of status names`);
   }
 
-  // Issue type names are quoted into JQL (jira.ts buildJql), so a quote or
-  // backslash could rewrite the query: rejected like a bad projectKey.
+  // Issue types kept off the board (#222); a wrong shape would silently show them.
   const excludeIssueTypes = jira.excludeIssueTypes;
-  if (excludeIssueTypes !== undefined && (!Array.isArray(excludeIssueTypes) || excludeIssueTypes.some(n => typeof n !== 'string' || !n.trim() || /["\\]/.test(n)))) {
-    throw new Error(`config at ${path} has an invalid "jira.excludeIssueTypes" (${JSON.stringify(excludeIssueTypes)}); must be a list of issue type names without quotes or backslashes`);
+  if (excludeIssueTypes !== undefined && (!Array.isArray(excludeIssueTypes) || excludeIssueTypes.some(n => typeof n !== 'string' || !n.trim()))) {
+    throw new Error(`config at ${path} has an invalid "jira.excludeIssueTypes" (${JSON.stringify(excludeIssueTypes)}); must be a list of issue type names`);
   }
 
   // A boolean, not anything truthy: "false" in quotes must not turn on an

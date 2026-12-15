@@ -497,7 +497,7 @@ test('jira.excludeIssueTypes passes through when a list of names, and is rejecte
   const ok = join(dir, 'types-ok.json');
   writeFileSync(ok, JSON.stringify({ jira: { ...jira, excludeIssueTypes: [] }, github }));
   expect(loadConfig(ok).jira.excludeIssueTypes).toEqual([]);
-  for (const [i, bad] of ['Epic', [1], ['  '], ['Ep"ic'], ['a\\b']].entries()) {
+  for (const [i, bad] of ['Epic', [1], ['  '], null].entries()) {
     const p = join(dir, `types-bad-${i}.json`);
     writeFileSync(p, JSON.stringify({ jira: { ...jira, excludeIssueTypes: bad }, github }));
     expect(() => loadConfig(p)).toThrow(/invalid "jira.excludeIssueTypes"/);

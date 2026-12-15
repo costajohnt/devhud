@@ -536,6 +536,12 @@ test('merged PR: comments before the merge are not new; a comment after it is', 
   // Closed unmerged: closedAt plays the same part.
   const closed = pr({ state: 'closed', closedAt: '2026-07-10T00:00:00Z', comments: [before] });
   expect(classifyCard({ ...base, card: card(), pr: closed, cs: none }).attention).not.toContain('new_pr_comments');
+  // A comment the board never showed open (it landed between the last open
+  // refresh and the merge) still raises; one from before that refresh does not.
+  const late = { author: 'reviewer', body: 'follow up on X', createdAt: '2026-07-09T23:59:30Z' };
+  const openAt = cs({ lastSeenPr: null, prOpenAt: '2026-07-09T23:58:00Z' });
+  const r2 = classifyCard({ ...base, card: card(), pr: merged([before, late]), cs: openAt });
+  expect(r2.newComments.map(c => c.body)).toEqual(['follow up on X']);
   // Open PR unchanged: no watermark means every comment is new.
   expect(classifyCard({ ...base, card: card(), pr: pr({ comments: [before] }), cs: none }).attention).toContain('new_pr_comments');
 });
