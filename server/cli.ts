@@ -234,12 +234,13 @@ export async function run(argv: string[], { config, statePath, configPath, probe
     const result = await opAction(ctx, { type: cmd, key, reason });
 
     if (values.json) {
-      const out = JSON.stringify('error' in result ? { ok: false, key, error: result.error } : { ok: true, key, jiraStatus: result.jiraStatus });
+      const out = JSON.stringify('error' in result ? { ok: false, key, error: result.error } : { ok: true, key, jiraStatus: result.jiraStatus, applied: result.applied !== false });
       return { code: 'error' in result ? 1 : 0, out, err };
     }
     if ('error' in result) return { code: 1, out: '', err: [err, `Error: ${result.error}`].join('\n') };
     // undefined: a pre-#171 server answered (see OpActionResult).
-    const out = result.jiraStatus ? `${key}: acknowledged (${result.jiraStatus})`
+    const out = result.applied === false ? `${key}: nothing to acknowledge${reason ? ` for ${reason}` : ''}; refresh and check \`devhud attention\``
+      : result.jiraStatus ? `${key}: acknowledged (${result.jiraStatus})`
       : result.jiraStatus === undefined ? `${key}: acknowledged` : `${key}: not currently on the board`;
     return { code: 0, out, err };
   }

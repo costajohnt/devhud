@@ -21,7 +21,7 @@ interface RawConfig {
   jira?: {
     baseUrl?: string; email?: string; apiToken?: string;
     projectKey?: string; accountId?: string; statuses?: Partial<JiraStatuses>;
-    statusOrder?: unknown;
+    statusOrder?: unknown; excludeIssueTypes?: unknown;
   };
   github?: {
     // Single-identity shape (backward compat): token/username/repos at the top level.
@@ -266,6 +266,13 @@ export function loadConfig(path: string = CONFIG_PATH): Config {
     throw new Error(`config at ${path} has an invalid "jira.statusOrder" (${JSON.stringify(statusOrder)}); must be a list of status names`);
   }
 
+  // Issue type names are quoted into JQL (jira.ts buildJql), so a quote or
+  // backslash could rewrite the query: rejected like a bad projectKey.
+  const excludeIssueTypes = jira.excludeIssueTypes;
+  if (excludeIssueTypes !== undefined && (!Array.isArray(excludeIssueTypes) || excludeIssueTypes.some(n => typeof n !== 'string' || !n.trim() || /["\\]/.test(n)))) {
+    throw new Error(`config at ${path} has an invalid "jira.excludeIssueTypes" (${JSON.stringify(excludeIssueTypes)}); must be a list of issue type names without quotes or backslashes`);
+  }
+
   // A boolean, not anything truthy: "false" in quotes must not turn on an
   // automatic write.
   if (c.autoTransitionStarted !== undefined && typeof c.autoTransitionStarted !== 'boolean') {
@@ -280,6 +287,7 @@ export function loadConfig(path: string = CONFIG_PATH): Config {
       projectKey: jira.projectKey!, accountId: jira.accountId!,
       statuses: { ...DEFAULT_STATUSES, ...(jira.statuses ?? {}) },
       ...(statusOrder ? { statusOrder: statusOrder as string[] } : {}),
+      ...(excludeIssueTypes ? { excludeIssueTypes: excludeIssueTypes as string[] } : {}),
     },
     github: {
       token: firstIdentity.token,

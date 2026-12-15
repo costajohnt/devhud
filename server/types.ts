@@ -54,6 +54,9 @@ export interface JiraConfig {
   // (sameStatus); statuses not listed follow, alphabetically. Optional:
   // DEFAULT_STATUS_ORDER in classify.ts applies when absent.
   statusOrder?: string[];
+  // Issue types kept off the board (#222): containers like Epics are
+  // discussion, not work. Absent = DEFAULT_EXCLUDED_ISSUE_TYPES; [] = none.
+  excludeIssueTypes?: string[];
 }
 
 // One GitHub credential set, covering a specific list of fully-qualified repos
@@ -658,7 +661,9 @@ export interface State {
 export type ActionResult =
   // jiraStatus: the acked card's Jira status (its board group), or null when it
   // is not on the board or the key is a PR ref.
-  | { ok: true; jiraStatus: string | null }
+  // applied: false when the ack changed nothing (no matching entry on the
+  // server's board), so callers can say so instead of reporting success (#222).
+  | { ok: true; jiraStatus: string | null; applied?: boolean }
   | { error: string; status?: number };
 
 export interface WriteGateResult {

@@ -38,12 +38,16 @@ const iso = (t: string | undefined | null): string | null => {
 // evaluates a bare date in the *user's* timezone, and a boundary card must be
 // re-fetched (it dedups by key) rather than missed, since nothing goes back for
 // it later.
+export const DEFAULT_EXCLUDED_ISSUE_TYPES = ['Epic'];
+
 export function buildJql(cfg: JiraConfig, doneSince?: string): string {
   // No watermark: drop the status clause entirely rather than keeping
   // `statusCategory != Done`, which would exclude the very cards the seeding
   // fetch exists to collect.
   const clause = doneSince ? ` AND (statusCategory != Done OR updated >= "${doneSince}")` : '';
-  return `project = ${cfg.projectKey} AND assignee = "${cfg.accountId}"${clause} ORDER BY updated DESC`;
+  const excluded = cfg.excludeIssueTypes ?? DEFAULT_EXCLUDED_ISSUE_TYPES;
+  const types = excluded.length ? ` AND issuetype not in (${excluded.map(t => `"${t}"`).join(', ')})` : '';
+  return `project = ${cfg.projectKey} AND assignee = "${cfg.accountId}"${types}${clause} ORDER BY updated DESC`;
 }
 
 // Cards this user reported, site-wide rather than project-scoped: a bug filed

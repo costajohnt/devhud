@@ -71,8 +71,12 @@ export function prAttention(pr: Pr, lastSeenPr: string | null | undefined, selfN
   const review = { id: pr.reviewedAt ? `${pr.reviewedBy ?? ''}@${pr.reviewedAt}` : '', at: pr.reviewedAt ?? null, actor: pr.reviewedBy ?? null };
   if (pr.state === 'open' && pr.reviewState === 'changes_requested') raise('changes_requested', review);
   if (pr.state === 'open' && !pr.isDraft && pr.reviewState === 'approved' && pr.ciStatus === 'passing') raise('ready_to_merge', review);
+  // A merged or closed PR's earlier comments are settled (#223): only a
+  // comment after the merge or close is news.
+  const endedAt = pr.state === 'open' ? null : pr.mergedAt ?? pr.closedAt;
+  const seen = endedAt && after(endedAt, lastSeenPr) ? endedAt : lastSeenPr;
   const newComments = (pr.comments ?? [])
-    .filter(c => !selfNames.has(c.author.toLowerCase()) && !c.isBot && !isBotLogin(c.author) && !isIgnoredAuthor(c.author, ignoreAuthors) && after(c.createdAt, lastSeenPr))
+    .filter(c => !selfNames.has(c.author.toLowerCase()) && !c.isBot && !isBotLogin(c.author) && !isIgnoredAuthor(c.author, ignoreAuthors) && after(c.createdAt, seen))
     .map(githubNewComment);
   if (newComments.length) raise('new_pr_comments', newestComment(newComments));
   return { attention, events, newComments };

@@ -348,6 +348,8 @@ export function createServer({ config, statePath, webDist, configPath, refreshFn
         const { type, key, reason } = body as { type?: string; key?: unknown; reason?: unknown };
         const result = applyAction({ state, config, type: type ?? '', key, reason });
         if ('error' in result) return send(result.status ?? 400, { error: result.error });
+        // One line per ack, so a Done that did not stick can be traced (#222).
+        console.log(`devhud: ${type} ${JSON.stringify(key)} ${typeof reason === 'string' ? JSON.stringify(reason) : 'all'} ${result.applied === false ? 'no-op' : 'applied'}`);
         try {
           saveState(statePath, state);
         } catch (e) {

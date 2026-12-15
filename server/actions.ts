@@ -97,7 +97,7 @@ function applyActionToSnapshot({ state, type, key, reason }: {
   if (type === 'ack' && (reason === 'review_requested' || reason === 'review_new_commits' || reason === 'review_reply')) {
     if (!PR_REF_RE.test(key)) return { error: `${reason} acks take a PR ref like owner/repo#123`, status: 400 };
     const rr = state.snapshot?.reviewRequests?.find(r => r.id === key);
-    if (!rr) return { ok: true, jiraStatus: null };
+    if (!rr) return { ok: true, jiraStatus: null, applied: false };
     rr.dismissed = true;
     (state.prs ??= {})[key] = { dismissedAt: rr.updatedAt };
     return { ok: true, jiraStatus: null };
@@ -117,7 +117,9 @@ function applyActionToSnapshot({ state, type, key, reason }: {
   // likewise only for a reason the PR currently shows.
   if (type === 'ack' && typeof reason === 'string' && PR_REF_RE.test(key)) {
     const u = state.snapshot?.unlinkedPrs?.find(p => `${p.repo}#${p.number}` === key);
-    if (!u?.attention?.includes(reason)) return { ok: true, jiraStatus: null };
+    // Comments may be marked seen even when the entry is not showing (a stale
+    // tab, #222): newer comments still land after the watermark.
+    if (!u || (reason !== 'new_pr_comments' && !u.attention?.includes(reason))) return { ok: true, jiraStatus: null, applied: false };
     const ps = ((state.ownPrs ??= {})[key] ??= { lastSeenPr: null });
     if (reason === 'new_pr_comments') {
       ps.lastSeenPr = seenThrough(dataHorizon(state), ps.lastSeenPr, u.newComments ?? [], 'github');
@@ -150,7 +152,11 @@ function applyActionToSnapshot({ state, type, key, reason }: {
     // ack for a reason not currently on the card would pre-mute it: the next
     // real CI failure would arrive already acked (classifyCard keeps acks
     // whose reason is true) and never surface.
-    if (!item?.attention.includes(reason)) return { ok: true, jiraStatus: item?.jiraStatus ?? null };
+    // Comment reasons are the exception (#222): advancing a watermark to the
+    // data horizon cannot hide a comment that arrives later, and the UI's
+    // view of the card may be ahead of or behind the server's.
+    const comment = reason === 'new_pr_comments' || reason === 'new_jira_comments';
+    if (!item || (!comment && !item.attention.includes(reason))) return { ok: true, jiraStatus: item?.jiraStatus ?? null, applied: false };
     if (reason === 'new_pr_comments') cs.lastSeenPr = seenThrough(horizon, cs.lastSeenPr, item.newComments, 'github');
     else if (reason === 'new_jira_comments') cs.lastSeenJira = seenThrough(horizon, cs.lastSeenJira, item.newComments, 'jira');
     else cs.acks = ackReasons(cs.acks, [reason], item.events, horizon);
