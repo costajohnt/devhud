@@ -327,6 +327,13 @@ rewrites `state.json` and would clobber the edit.
 Each is idempotent and takes its own backup, so running one you didn't need is
 harmless.
 
+### Upgrading to 0.4.0
+
+- Epics leave the board and Needs Attention by default (#222). Set
+  `jira.excludeIssueTypes` to `[]` to keep them, or list other types to hide.
+- `ack` results carry `applied: false` when nothing was dismissed; the CLI,
+  MCP and dashboard say so instead of reporting success.
+
 ### Upgrading to 0.3.0
 
 0.3.0 removes the aliases 0.2.0 (#172) kept for one release when TODO became
