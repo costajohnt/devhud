@@ -97,7 +97,7 @@ function applyActionToSnapshot({ state, type, key, reason }: {
   if (type === 'ack' && (reason === 'review_requested' || reason === 'review_new_commits' || reason === 'review_reply')) {
     if (!PR_REF_RE.test(key)) return { error: `${reason} acks take a PR ref like owner/repo#123`, status: 400 };
     const rr = state.snapshot?.reviewRequests?.find(r => r.id === key);
-    if (!rr) return { ok: true, jiraStatus: null };
+    if (!rr) return { ok: true, jiraStatus: null, applied: false };
     rr.dismissed = true;
     (state.prs ??= {})[key] = { dismissedAt: rr.updatedAt };
     return { ok: true, jiraStatus: null };
@@ -117,7 +117,7 @@ function applyActionToSnapshot({ state, type, key, reason }: {
   // likewise only for a reason the PR currently shows.
   if (type === 'ack' && typeof reason === 'string' && PR_REF_RE.test(key)) {
     const u = state.snapshot?.unlinkedPrs?.find(p => `${p.repo}#${p.number}` === key);
-    if (!u?.attention?.includes(reason)) return { ok: true, jiraStatus: null };
+    if (!u?.attention?.includes(reason)) return { ok: true, jiraStatus: null, applied: false };
     const ps = ((state.ownPrs ??= {})[key] ??= { lastSeenPr: null });
     if (reason === 'new_pr_comments') {
       ps.lastSeenPr = seenThrough(dataHorizon(state), ps.lastSeenPr, u.newComments ?? [], 'github');
@@ -150,7 +150,9 @@ function applyActionToSnapshot({ state, type, key, reason }: {
     // ack for a reason not currently on the card would pre-mute it: the next
     // real CI failure would arrive already acked (classifyCard keeps acks
     // whose reason is true) and never surface.
-    if (!item?.attention.includes(reason)) return { ok: true, jiraStatus: item?.jiraStatus ?? null };
+    // A no-op says so (applied: false, #222) so a stale tab's Done is not
+    // reported as done.
+    if (!item?.attention.includes(reason)) return { ok: true, jiraStatus: item?.jiraStatus ?? null, applied: false };
     if (reason === 'new_pr_comments') cs.lastSeenPr = seenThrough(horizon, cs.lastSeenPr, item.newComments, 'github');
     else if (reason === 'new_jira_comments') cs.lastSeenJira = seenThrough(horizon, cs.lastSeenJira, item.newComments, 'jira');
     else cs.acks = ackReasons(cs.acks, [reason], item.events, horizon);

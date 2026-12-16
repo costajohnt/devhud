@@ -257,3 +257,13 @@ describe('sign-in', () => {
     expect(hook.needsLogin).toBe(true);
   });
 });
+
+test('an ack the server reports as a no-op returns false and says why (#222)', async () => {
+  vi.stubGlobal('fetch', vi.fn((url: string) => Promise.resolve(url === '/api/action'
+    ? { ok: true, json: async () => ({ ok: true, jiraStatus: null, applied: false }) }
+    : { ok: true, json: async () => snap('t2') })));
+  let ok!: boolean;
+  await act(async () => { ok = await hook.act({ type: 'ack', key: 'P-1', reason: 'new_jira_comments' }); });
+  expect(ok).toBe(false);
+  expect(hook.actionError).toMatch(/Nothing was dismissed/);
+});

@@ -81,7 +81,14 @@ export function useData() {
         } catch { /* non-JSON error body, keep the status-based message */ }
         throw new Error(message);
       }
+      const j = await res.json().catch(() => ({})) as { applied?: boolean };
       await get();
+      // The server had nothing to dismiss (#222): its board differs from this
+      // tab's. Say so rather than let the entry vanish and come back.
+      if (j.applied === false) {
+        setActionError('Nothing was dismissed: the server no longer shows that entry. The board has been reloaded.');
+        return false;
+      }
       setActionError(null);
       return true;
     } catch (e) {

@@ -38,6 +38,8 @@ const iso = (t: string | undefined | null): string | null => {
 // evaluates a bare date in the *user's* timezone, and a boundary card must be
 // re-fetched (it dedups by key) rather than missed, since nothing goes back for
 // it later.
+export const DEFAULT_EXCLUDED_ISSUE_TYPES = ['Epic'];
+
 export function buildJql(cfg: JiraConfig, doneSince?: string): string {
   // No watermark: drop the status clause entirely rather than keeping
   // `statusCategory != Done`, which would exclude the very cards the seeding
@@ -74,6 +76,7 @@ interface RawJiraIssue {
   fields: {
     summary?: string;
     status?: { name?: string; statusCategory?: { key?: string } };
+    issuetype?: { name?: string };
     assignee?: { accountId?: string };
     fixVersions?: { name?: string }[];
     labels?: string[];
@@ -183,7 +186,10 @@ async function fetchLatestComments(key: string, cfg: JiraConfig, auth: string): 
 
 export async function fetchJiraCards(cfg: JiraConfig, doneSince?: string): Promise<Card[]> {
   const auth = basicAuth(cfg);
-  const fields = 'summary,status,fixVersions,labels,description,created,updated,comment,assignee';
+  const fields = 'summary,status,fixVersions,labels,description,created,updated,comment,assignee,issuetype';
+  // Filtered here, not in JQL: Jira rejects a JQL issuetype name the site
+  // does not have, which would fail every refresh on a site with no Epics.
+  const excluded = new Set((cfg.excludeIssueTypes ?? DEFAULT_EXCLUDED_ISSUE_TYPES).map(t => t.trim().toLowerCase()));
   const cards: Card[] = [];
   const seenKeys = new Set<string>();
 
@@ -191,6 +197,7 @@ export async function fetchJiraCards(cfg: JiraConfig, doneSince?: string): Promi
     for (const issue of issues) {
       if (seenKeys.has(issue.key)) continue;
       seenKeys.add(issue.key);
+      if (excluded.has((issue.fields?.issuetype?.name ?? '').trim().toLowerCase())) continue;
       const mapped = mapIssue(issue, cfg);
       const total = issue.fields?.comment?.total ?? mapped.comments.length;
       if (total > mapped.comments.length) {

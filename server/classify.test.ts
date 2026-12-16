@@ -520,3 +520,28 @@ test('merged_not_in_test: a merge older than the card-state retention window nev
   expect(classifyCard({ ...base, card: card(), pr: m, cs: cs(), now: '2026-03-01T00:00:00Z' }).attention).toContain('merged_not_in_test');
   expect(classifyCard({ ...base, card: card(), pr: m, cs: cs(), now: '2026-04-15T00:00:00Z' }).attention).not.toContain('merged_not_in_test');
 });
+
+// #223: a merged PR's pre-merge comments are settled, even with no watermark.
+test('merged PR: comments before the merge are not new; a comment after it is', () => {
+  const merged = (comments: Pr['comments']) => pr({ state: 'merged', mergedAt: '2026-07-10T00:00:00Z', comments });
+  const before = { author: 'reviewer', body: 'nit', createdAt: '2026-07-09T00:00:00Z' };
+  const afterMerge = { author: 'reviewer', body: 'this broke prod', createdAt: '2026-07-11T00:00:00Z' };
+  const none = cs({ lastSeenPr: null });
+  expect(classifyCard({ ...base, card: card(), pr: merged([before]), cs: none }).attention).not.toContain('new_pr_comments');
+  const r = classifyCard({ ...base, card: card(), pr: merged([before, afterMerge]), cs: none });
+  expect(r.attention).toContain('new_pr_comments');
+  expect(r.newComments.map(c => c.body)).toEqual(['this broke prod']);
+  // A watermark past the merge still wins.
+  expect(classifyCard({ ...base, card: card(), pr: merged([afterMerge]), cs: cs({ lastSeenPr: '2026-07-12T00:00:00Z' }) }).attention).not.toContain('new_pr_comments');
+  // Closed unmerged: closedAt plays the same part.
+  const closed = pr({ state: 'closed', closedAt: '2026-07-10T00:00:00Z', comments: [before] });
+  expect(classifyCard({ ...base, card: card(), pr: closed, cs: none }).attention).not.toContain('new_pr_comments');
+  // A comment the board never showed open (it landed between the last open
+  // refresh and the merge) still raises; one from before that refresh does not.
+  const late = { author: 'reviewer', body: 'follow up on X', createdAt: '2026-07-09T23:59:30Z' };
+  const openAt = cs({ lastSeenPr: null, prOpenAt: '2026-07-09T23:58:00Z' });
+  const r2 = classifyCard({ ...base, card: card(), pr: merged([before, late]), cs: openAt });
+  expect(r2.newComments.map(c => c.body)).toEqual(['follow up on X']);
+  // Open PR unchanged: no watermark means every comment is new.
+  expect(classifyCard({ ...base, card: card(), pr: pr({ comments: [before] }), cs: none }).attention).toContain('new_pr_comments');
+});

@@ -147,3 +147,15 @@ test('applyAction validates type, key format and reason before creating any stat
   }
   expect(Object.keys(state.cards)).toEqual([]);
 });
+
+// #222: a Done from a tab whose board differs from the server's must say it
+// changed nothing instead of reporting success.
+test('an ack the server snapshot does not show reports applied: false and records nothing', () => {
+  const state = stateWithItem();
+  expect(applyAction({ state, config, type: 'ack', key: 'P-1', reason: 'new_jira_comments' })).toEqual({ ok: true, jiraStatus: 'In Progress', applied: false });
+  expect(applyAction({ state, config, type: 'ack', key: 'P-1', reason: 'changes_requested' })).toEqual({ ok: true, jiraStatus: 'In Progress', applied: false });
+  expect(applyAction({ state, config, type: 'ack', key: 'P-9', reason: 'new_jira_comments' })).toEqual({ ok: true, jiraStatus: null, applied: false });
+  expect(cardState(state, 'P-1').lastSeenJira).toBeNull();
+  expect(cardState(state, 'P-1').acks ?? null).toBeNull();
+  expect(p1(state).attention).toEqual(['ci_failing']);
+});

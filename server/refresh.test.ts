@@ -1031,3 +1031,13 @@ test('cardTrail: a card with nothing to say has an empty trail', () => {
   const p = buildSnapshot({ cards: [card()], prs: [], state: emptyState(), config, errors: {} });
   expect(p.groups[0]!.items[0]!.trail).toEqual([]);
 });
+
+// #223: the last refresh that saw the linked PR open bounds which comments a
+// later merge settles.
+test('buildSnapshot stamps prOpenAt while the linked PR is open, and keeps it once merged', () => {
+  const state = emptyState();
+  buildSnapshot({ cards: [card()], prs: [pr()], state, config, errors: {}, dataAsOf: '2026-07-09T00:00:00.000Z' });
+  expect(state.cards['PROJ-1']!.prOpenAt).toBe('2026-07-09T00:00:00.000Z');
+  buildSnapshot({ cards: [card()], prs: [pr({ state: 'merged', mergedAt: '2026-07-10T00:00:00Z' })], state, config, errors: {}, dataAsOf: '2026-07-11T00:00:00.000Z' });
+  expect(state.cards['PROJ-1']!.prOpenAt).toBe('2026-07-09T00:00:00.000Z');
+});
