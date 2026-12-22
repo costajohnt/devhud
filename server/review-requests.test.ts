@@ -156,6 +156,19 @@ test('involvementFor: a force push after the review raises even with old commit 
   expect(involvementFor(pr({ pushes: null }), 'me')).toBeNull();
 });
 
+// #210: a commit made before the review and pushed after it has no usable date;
+// the head no longer being the reviewed commit gives it away.
+test('involvementFor: an old commit pushed after the review raises when the head is not the reviewed commit', () => {
+  const at = (state: string, oid: string, by = 'sam') => pr({ headRefOid: 'new', ...head(1, by), reviews: { nodes: [{ submittedAt: T(5), state, commit: { oid } }] } });
+  expect(involvementFor(at('CHANGES_REQUESTED', 'old'), 'me')).toEqual({ reason: 'review_new_commits', at: T(5), actor: 'sam' });
+  expect(involvementFor(at('APPROVED', 'new'), 'me')).toBeNull();
+  // A thread reply is a COMMENTED review on the thread's old commit.
+  expect(involvementFor(at('COMMENTED', 'old'), 'me')).toBeNull();
+  expect(involvementFor(at('APPROVED', 'old', 'me'), 'me')).toBeNull();
+  // The user's own later force push also moves the head.
+  expect(involvementFor({ ...at('APPROVED', 'old'), pushes: { nodes: [commit(1), forcePush(7, 'me')] } }, 'me')).toBeNull();
+});
+
 test('involvementFor: a reply to the user raises until they review or comment again', () => {
   const thread = (...cs: ReturnType<typeof c>[]) => ({ reviewThreads: { nodes: [{ comments: { nodes: cs } }] } });
   // Inline thread: oldest reply after the user's comment, with who wrote it.
